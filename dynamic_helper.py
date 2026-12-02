@@ -7,6 +7,9 @@ T = [0;0; sum of all torques]
 T_sep = [T1, T2, T3, T4]
 """
 
+def is_unit_quaternion(q):
+    return np.sqrt(q[0]**2 + q[1]**2 + q[2]**2 + q[3]**2) == 1
+
 def euler2quaternion(roll, pitch, yaw):
     # roll = thetax = phi
     # pitch = thetay = theta
@@ -50,7 +53,7 @@ def calc_quat_rate(q, w):
 
     return q_dot
 
-def calc_v_rate(q, T):
+def calc_v_rate(q, T, v):
     """Gets the quaternion and the control input and outputs the rate of change of velocity"""
 
     # T = [0;0;T]
@@ -63,15 +66,27 @@ def calc_v_rate(q, T):
         [2*(qx*qz - qw*qy), 2*(qy*qz + qw*qx), 1-2*(qx**2 + qy**2)]
     ])
 
-    v_dot = g_mat + (1/m) * R @ T 
+    # v_dot = g_mat + (1/m) * R @ T # without linear drag model
+    v_dot = g_mat + (1/m) * R @ T - cD*v # with linear drag model
 
     return v_dot
 
 def calc_tau(T_sep):
     """Calculate the body torque vector tau_b given the thrust of all 4 rotors"""
+    
+    T1, T2, T3, T4 = T_sep[0], T_sep[1], T_sep[2], T_sep[3]
+    tau = np.array([
+        [l/np.sqrt(2) * (T1 + T2 - T3 - T4)],
+        [l/np.sqrt(2)*(-T1 + T2 + T3 - T4)],
+        [ct*(T1 - T2 + T3 - T4)]
+    ])
+
+    return tau
 
 def calc_omeg_rate(T_sep, w):
 
     tau = calc_tau(T_sep)
 
     w_dot = np.linagl.inv(J) @ (tau - np.cross(w, J@w))
+
+    return w_dot
