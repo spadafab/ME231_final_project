@@ -1,5 +1,6 @@
 import numpy as np
 from utils.common import *
+import casadi as ca
 
 """
 Note:
@@ -36,6 +37,9 @@ def quaternion2euler(qw, qx, qy, qz):
     yaw = np.atan2(2*(qw*qz + qx*qy), 1-2*(qy**2 + qz**2))
 
     return [roll, pitch, yaw]
+
+def calc_sumT(T):
+    return T[0] + T[1] + T[2] + T[3]
 
 def calc_quat_rate(q, w):
     """Calculates the rotational kinematics of quaternion using standard Hamilton product"""
@@ -90,3 +94,31 @@ def calc_omeg_rate(T_sep, w):
     w_dot = np.linagl.inv(J) @ (tau - np.cross(w, J@w))
 
     return w_dot
+
+def f(x,u):
+    """Calculate the dynamics f, helper function for Runge-Kutta"""
+
+    p = x[0: npos]
+    q = x[npos: nq]
+    v = x[npos + nq: nv]
+    w = x[npos + nq + nv:]
+    T_coll = np.array([[0], [0], [calc_sumT(u)]])
+
+    p_dot = v
+    q_dot = calc_quat_rate(q, w)
+    v_dot = calc_v_rate(q, T_coll, v)
+    w_dot = calc_omeg_rate(u, w)
+
+    return ca.vertcat(p_dot, q_dot, v_dot, w_dot)
+
+def rk4_step_dyn(x, u):
+    """Calculates the fRK4(x,u) for 4th order Runge-Kutta intergration"""
+
+    # get the individual components of state
+    k1 = f(x, u)
+    k2 = f(x + dt/2*k1, u)
+    k3 = f(x + dt/2*k2, u)
+    k4 = f(x + dt*k3, u)
+
+    return 1/6 * (k1 + 2*k2 + 2*k3 + k4)
+
