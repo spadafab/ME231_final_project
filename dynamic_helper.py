@@ -34,7 +34,7 @@ def quaternion2euler(qw, qx, qy, qz):
 
     roll = np.arctan2(2 * (qw * qx + qy * qz), 1 - 2*(qx**2 + qy**2))
     pitch = np.arcsin(np.clip(2*(qw*qy - qz*qx), -1, 1))
-    yaw = np.atan2(2*(qw*qz + qx*qy), 1-2*(qy**2 + qz**2))
+    yaw = np.arctan2(2*(qw*qz + qx*qy), 1-2*(qy**2 + qz**2))
 
     return [roll, pitch, yaw]
 
@@ -62,6 +62,8 @@ def calc_v_rate(q, T, v):
     """Gets the quaternion and the control input and outputs the rate of change of velocity"""
 
     # T = [0;0;T]
+
+    q =  q/ca.norm_2(q)
 
     qw, qx, qy, qz = q[0], q[1], q[2], q[3]
 
@@ -103,7 +105,7 @@ def f(x,u):
     q = x[3: 7]
     v = x[7: 10]
     w = x[10:13]
-    T_coll = np.array([[0], [0], [calc_sumT(u)]])
+    T_coll = ca.vertcat(0, 0, calc_sumT(u))
 
     p_dot = v
     q_dot = calc_quat_rate(q, w)
