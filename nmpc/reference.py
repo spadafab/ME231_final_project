@@ -1,8 +1,8 @@
 """Turn planner waypoints into a time-indexed reference the NMPC can track.
 
-This is the hand-off point between the planners (Nimran / Brittany) and the
-NMPC. The planners output 3D waypoints; the NMPC needs p_ref(t) and v_ref(t)
-at every node of its horizon. Two cases are supported:
+This is the hand-off point between the planners and the NMPC. The planners
+output 3D waypoints; the NMPC needs p_ref(t) and v_ref(t) at every node of
+its horizon. Two cases are supported:
 
 * waypoints WITH timestamps (e.g. a dynamics-based / time-optimal planner):
   the timestamps are used as-is.

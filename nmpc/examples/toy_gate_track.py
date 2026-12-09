@@ -1,7 +1,8 @@
-"""Toy problem: NMPC tracks waypoints through a 4-gate loop.
+"""NMPC tracks waypoints through a gate track.
 
-    python nmpc/examples/toy_gate_track.py               # default 5 m/s reference
+    python nmpc/examples/toy_gate_track.py               # 4-gate toy loop, 5 m/s
     python nmpc/examples/toy_gate_track.py --speed 8 --laps 3
+    python nmpc/examples/toy_gate_track.py --track race --speed 15
 
 Until the planners are merged, waypoints come from `naive_waypoints`
 (points before / at / after each gate) timed at a constant speed.
@@ -33,8 +34,12 @@ def draw_gate(ax, gt, three_d=True):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--track", choices=["toy", "race"], default="toy",
+                    help="toy: 4-gate loop, race: common 10-gate track")
     ap.add_argument("--speed", type=float, default=5.0, help="nominal reference speed [m/s]")
     ap.add_argument("--laps", type=int, default=3)
+    ap.add_argument("--approach", type=float, default=1.0,
+                    help="distance of the before/after waypoints from each gate [m]")
     ap.add_argument("--N", type=int, default=20)
     ap.add_argument("--dt", type=float, default=0.05)
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "results"))
@@ -42,10 +47,15 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     params = nmpc.QuadParams()
-    gates = nmpc.toy_track()
+    if args.track == "race":
+        gates = nmpc.race_track()
+        waypoints = np.vstack([nmpc.RACE_START,
+                               nmpc.naive_waypoints(gates, approach=args.approach)])
+    else:
+        gates = nmpc.toy_track()
+        waypoints = nmpc.naive_waypoints(gates, approach=args.approach)
 
     # ---- planner output (placeholder) -> reference ------------------------
-    waypoints = nmpc.naive_waypoints(gates)
     ref = nmpc.WaypointReference(waypoints, speed=args.speed, closed=True)
 
     # ---- controller --------------------------------------------------------
@@ -106,12 +116,12 @@ def main():
     ax.set_xlabel("t [s]"); ax.set_ylabel("tracking error [m]")
     ax.set_title(f"Tracking error / solver time  (N={args.N}, dt={args.dt})")
 
-    fig.suptitle(f"NMPC on toy gate track — ref {args.speed} m/s, lap "
+    fig.suptitle(f"NMPC on {args.track} gate track — ref {args.speed} m/s, lap "
                  f"{stats['lap_time']:.2f} s, RMSE {stats['track_rmse']:.3f} m")
     fig.tight_layout()
-    path = os.path.join(args.out, f"nmpc_toy_track_v{args.speed:g}.png")
+    path = os.path.join(args.out, f"nmpc_{args.track}_track_v{args.speed:g}.png")
     fig.savefig(path, dpi=130)
-    np.savez(os.path.join(args.out, f"nmpc_toy_track_v{args.speed:g}.npz"), **log)
+    np.savez(os.path.join(args.out, f"nmpc_{args.track}_track_v{args.speed:g}.npz"), **log)
     print("saved", path)
 
 

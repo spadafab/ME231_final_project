@@ -1,54 +1,57 @@
-"""Quadrotor rigid-body model shared by the NMPC and the toy simulator.
-
-Conventions are the SAME as the dynamics-based (CPC) planner on branch
-`cpc-dyn-planner` (utils/common.py, dynamic_helper.py), so that state vectors
-and rotor thrusts can be passed between planner and controller unchanged:
+r"""Quadrotor rigid-body model used by the NMPC and the simulator.
 
 State  x (13): [p (3), q (4, w-x-y-z, body->world), v (3), omega (3, body frame)]
-Input  u (4) : individual rotor thrusts [T1, T2, T3, T4] in Newtons
+Input  u (4) : individual rotor thrusts [T1, T2, T3, T4] in newtons
 
 World frame is z-up, gravity = [0, 0, -g].
 Rotor layout ("X" configuration, seen from above, x forward, y left):
 
         T2 (-x,+y)   T1 (+x,+y)
-               \\     /
+               \     /
                  [ ]
-               /     \\
+               /     \
         T3 (-x,-y)   T4 (+x,-y)
 
-which gives exactly the planner's torque map
+Torque map (same as `torque_allocation` in params.json):
     tau_x = l/sqrt2 * ( T1 + T2 - T3 - T4)
     tau_y = l/sqrt2 * (-T1 + T2 + T3 - T4)
     tau_z = c_tau   * ( T1 - T2 + T3 - T4)
-Optional linear drag  -c_drag * v  (the planner uses this; default 0 here).
+Optional linear drag  -c_drag * v  (default 0).
 
-Default parameters follow the race quadrotor used in
-A. Romero et al., "Model Predictive Contouring Control for Time-Optimal
-Quadrotor Flight", T-RO 2022 (thrust-to-weight ratio ~3.3).
+Vehicle parameters are the team's common variables, read from params.json
+at the repository root.
 """
+import json
+import os
 from dataclasses import dataclass, field
-
-# state index slices (planner convention)
-P, Q, V, W = slice(0, 3), slice(3, 7), slice(7, 10), slice(10, 13)
 
 import casadi as ca
 import numpy as np
 
+# state index slices
+P, Q, V, W = slice(0, 3), slice(3, 7), slice(7, 10), slice(10, 13)
+
 NX = 13
 NU = 4
+
+PARAMS_FILE = os.path.join(os.path.dirname(__file__), "..", "params.json")
+with open(PARAMS_FILE) as _f:
+    COMMON = json.load(_f)                               # common variables
 
 
 @dataclass
 class QuadParams:
-    mass: float = 0.85                                   # kg
-    arm_length: float = 0.15                             # m, hub -> rotor
-    inertia: tuple = (1.0e-3, 1.0e-3, 1.7e-3)            # kg m^2 (diag)
-    c_tau: float = 0.05                                  # yaw torque / thrust [m]
-    thrust_min: float = 0.0                              # N, per rotor
-    thrust_max: float = 7.0                              # N, per rotor
-    omega_max: tuple = (10.0, 10.0, 4.0)                 # rad/s body-rate limits
-    c_drag: float = 0.0                                  # 1/s, linear drag (planner: cD)
-    g: float = 9.81
+    # common variables (params.json)
+    mass: float = COMMON["mass"]                         # kg
+    arm_length: float = COMMON["arm_length"]             # m, hub -> rotor
+    inertia: tuple = tuple(COMMON["inertia_diag"])       # kg m^2 (diag)
+    c_tau: float = COMMON["c_tau"]                       # yaw torque / thrust [m]
+    thrust_min: float = COMMON["rotor_thrust_min"]       # N, per rotor
+    thrust_max: float = COMMON["rotor_thrust_max"]       # N, per rotor
+    omega_max: tuple = tuple(COMMON["omega_max"])        # rad/s body-rate limits
+    g: float = COMMON["gravity"]
+    # not yet agreed
+    c_drag: float = 0.0                                  # 1/s, linear drag
     spins: tuple = field(default=(1.0, -1.0, 1.0, -1.0))
 
     @property

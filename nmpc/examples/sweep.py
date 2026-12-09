@@ -63,7 +63,7 @@ def horizon_sweep(speed=8.0):
 
 
 def speed_sweep(N=20):
-    speeds = [4, 6, 8, 10, 11, 12, 13, 14]
+    speeds = [4, 6, 8, 10, 12, 14, 16, 18, 20]
     rows = [run(v, N) for v in speeds]
     save(rows, "speed")
     fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))

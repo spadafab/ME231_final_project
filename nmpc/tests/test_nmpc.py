@@ -21,8 +21,16 @@ def test_rear_thrust_pitches_forward():
     assert tau[2] > 0 and abs(tau[1]) < 1e-12
 
 
+def test_allocation_matches_common_params():
+    # common variables: torque map must equal torque_allocation in params.json
+    p = nmpc.QuadParams()
+    common = nmpc.quadrotor.COMMON
+    assert np.allclose(p.allocation_matrix()[1:], common["torque_allocation"])
+    assert np.isclose(4 * p.thrust_max, common["thrust_max"])
+
+
 def test_torque_map_matches_cpc_planner():
-    # same formula as calc_tau() in dynamic_helper.py (branch cpc-dyn-planner)
+    # same formula as calc_tau() in the CPC planner (dynamic_helper.py)
     p = nmpc.QuadParams()
     T1, T2, T3, T4 = T = np.array([1.3, 2.1, 0.7, 1.9])
     l, ct = p.arm_length, p.c_tau

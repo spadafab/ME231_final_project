@@ -1,4 +1,4 @@
-"""Nonlinear MPC for waypoint tracking (Gia).
+"""Nonlinear MPC for waypoint tracking.
 
 Block in the team pipeline:
 
