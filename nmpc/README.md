@@ -18,6 +18,7 @@ pip install -r nmpc/requirements.txt
 python -m pytest nmpc/tests -q                        # 8 sanity tests (~6 s)
 python nmpc/examples/toy_gate_track.py --speed 8      # toy problem + plots
 python nmpc/examples/toy_gate_track.py --track race --speed 15 --laps 2 --approach 2.5
+python nmpc/examples/cpc_race_track.py                # track the saved CPC trajectory (needs master's main_result_dyn/)
 python nmpc/examples/sweep.py horizon                 # solve time vs horizon N
 python nmpc/examples/sweep.py speed                   # how fast can NMPC go?
 ```
@@ -51,7 +52,7 @@ Drag is not agreed yet, so `c_drag = 0`.
 | `controller.py` | `NMPC` (the optimisation) and `NMPCTracker` (NMPC + reference, `step(x, t)`) |
 | `track.py` | `Gate`, common race track, 4-gate toy track, placeholder waypoints, gate-passage check |
 | `simulator.py` | closed-loop simulator stand-in + team metrics (`compute_stats`) |
-| `examples/` | toy problem and parameter sweeps |
+| `examples/` | toy problem, CPC trajectory tracking, parameter sweeps |
 | `tests/` | pytest checks (hover equilibrium, torque map = `params.json`, CPC reference, convergence, gates) |
 
 ## Interface contract (please check before merging)
@@ -141,6 +142,18 @@ On the race track every gate is passed through its opening. After gate 7 the
 placeholder reference passes 0.3 m outside the frame of gate 6 on its way to
 gate 8, which `gate_crossings` reports as a miss of gate 6. This is a
 reference (planner) issue, not a tracking error.
+
+**CPC trajectory** (`cpc_race_track.py`, saved CPC solution on master, one pass
+start → gate 9, 8.27 s, up to 68 m/s):
+
+* The CPC was solved with `_RAW_GATE_CENTERS` as gate centers, without the
+  (2.5, 0, 2.5) offset that gives the real centers. The script shifts the whole
+  path by this offset (same for every gate, position-independent dynamics).
+* NMPC passes 9/10 gates through the opening, RMSE 0.48 m, mean solve 31 ms,
+  rotors saturated 25 % of the time (expected for a time-optimal reference).
+* Gate 7 is missed by the CPC path itself: it reaches the gate and turns back,
+  since the CPC does not constrain the crossing direction.
+* The error spike just before the end comes from the reference stopping at tN.
 
 Exact values vary slightly between runs and machines. CSVs are in `results/`.
 
