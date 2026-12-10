@@ -28,3 +28,20 @@ the following command to check out the simulator version pinned by this project:
 git submodule update --init -- MuJoCo-drones-gym_accel
 ```
 
+## Controller setup
+
+Use Python 3.12 or newer for the pinned dependencies. From this folder, create a virtual environment on the target platform:
+
+```bash
+python3 -m venv .venv
+```
+
+Activate it on macOS/Linux with `source .venv/bin/activate`, or on Windows PowerShell with `.venv\Scripts\Activate.ps1`. Then install the controller dependencies:
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -c "import openscvx, numpy, scipy, matplotlib; print('Dependencies OK')"
+```
+
+Run `python MPCC.py` from this folder. The bundled `planner_orbit.pkl` supplies the reference, so the planner does not need to run first. PDF plotting additionally requires a working LaTeX installation with the `amsmath` and `bm` packages (for example, TeX Live, MacTeX, or MiKTeX). Install LaTeX using the target platform's package manager.
