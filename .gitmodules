@@ -1,0 +1,3 @@
+[submodule "MuJoCo-drones-gym_accel"]
+	path = MuJoCo-drones-gym_accel
+	url = https://github.com/spadafab/MuJoCo-drones-gym_accel.git

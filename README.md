@@ -17,3 +17,14 @@ The project considers:
 - A simulator
     Refactor an open source simulator.
 
+## Simulator submodule
+
+The project uses [MuJoCo-drones-gym_accel](https://github.com/spadafab/MuJoCo-drones-gym_accel),
+forked from [MuJoCo-drones-gym](https://github.com/tau-intelligence/MuJoCo-drones-gym),
+as a Git submodule in `MuJoCo-drones-gym_accel/`. From the project root, run
+the following command to check out the simulator version pinned by this project:
+
+```sh
+git submodule update --init -- MuJoCo-drones-gym_accel
+```
+
