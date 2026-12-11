@@ -5,9 +5,13 @@ Contents (as agreed in the meeting notes):
     * Constraints       : box constraints, gate constraints (planner), gate cones (MPCC)
     * Race track        : number of gates, gate centers, gate geometry
 
-The vehicle and the track are those of OpenSCvx ``examples/drone/drone_racing.py``
-(0.5.3 development branch). Gravity is set to 9.81 m/s^2 (the example uses 9.18).
+The vehicle parameters are read from ``params.json`` (the team's common drone
+model, matching the simulator). The track is that of OpenSCvx
+``examples/drone/drone_racing.py`` (0.5.3 development branch).
 """
+
+import json
+from pathlib import Path
 
 import numpy as np
 
@@ -15,47 +19,40 @@ import openscvx as ox
 from openscvx.utils import gen_vertices, rot
 
 ###############################################################################
-# Global variables
+# Global variables (vehicle parameters read from params.json, the team's
+# common drone model, which matches the simulator's HIGH_PERF_DRONE)
 ###############################################################################
-G = 9.81  # gravity [m/s^2]
+_PARAMS_FILE = Path(__file__).resolve().parent / "params.json"
+with open(_PARAMS_FILE) as _f:
+    PARAMS = json.load(_f)
+
+G = PARAMS["gravity"]  # gravity [m/s^2]
 GRAVITY = np.array([0.0, 0.0, -G])
-MASS = 1.0  # [kg]
-J_DIAG = np.array([1.0, 1.0, 1.0])  # inertia diagonal [kg m^2]
+MASS = PARAMS["mass"]  # [kg]
+J_DIAG = np.array(PARAMS["inertia_diag"])  # inertia diagonal [kg m^2]
 
-T_MAX = 4.179446268 * 9.81  # max collective thrust [N]
-TAU_MAX = np.array([18.665, 18.665, 0.55562])  # max body torque [N m]
+T_MAX = PARAMS["thrust_max"]  # max collective thrust [N]
+TAU_MAX = np.array(PARAMS["torque_max"])  # max body torque [N m]
 
-# Rotor-level model (Romero et al., Eq. 13). Arm length and drag-torque
-# coefficient are chosen so that the 4-rotor model reaches the same
-# torque limits as the collective-thrust model of drone_racing.py.
-N_ROTORS = 4
-F_ROTOR_MAX = T_MAX / N_ROTORS  # [N]
-F_ROTOR_MIN = 0.0
-ARM_LENGTH = TAU_MAX[0] / (np.sqrt(2.0) * F_ROTOR_MAX)  # l   [m]
-
-print(ARM_LENGTH)
-C_TAU = TAU_MAX[2] / (2.0 * F_ROTOR_MAX)  # c_tau [m]
+# Rotor-level model (Romero et al., Eq. 13)
+N_ROTORS = PARAMS["n_rotors"]
+F_ROTOR_MAX = PARAMS["rotor_thrust_max"]  # [N]
+F_ROTOR_MIN = PARAMS["rotor_thrust_min"]  # [N]
+ARM_LENGTH = PARAMS["arm_length"]  # l     [m]
+C_TAU = PARAMS["c_tau"]  # c_tau [m]
 
 # Allocation matrix: [T, tau_x, tau_y, tau_z]^T = ALLOC @ f
-_lr = ARM_LENGTH / np.sqrt(2.0)
-ALLOC = np.array(
-    [
-        [1.0, 1.0, 1.0, 1.0],
-        [_lr, _lr, -_lr, -_lr],
-        [-_lr, _lr, _lr, -_lr],
-        [C_TAU, -C_TAU, C_TAU, -C_TAU],
-    ]
-)
+ALLOC = np.vstack([np.ones(N_ROTORS), np.array(PARAMS["torque_allocation"])])
 ALLOC_INV = np.linalg.inv(ALLOC)
 
 # State bounds
-POS_MIN = np.array([-200.0, -100.0, 15.0])
-POS_MAX = np.array([200.0, 100.0, 200.0])
-VEL_MAX = np.array([100.0, 100.0, 100.0])
-OMEGA_MAX = np.array([10.0, 10.0, 10.0])
+POS_MIN = np.array(PARAMS["pos_min"])
+POS_MAX = np.array(PARAMS["pos_max"])
+VEL_MAX = np.array(PARAMS["vel_max"])
+OMEGA_MAX = np.array(PARAMS["omega_max"])
 
 # Start point of the race
-P_START = np.array([10.0, 0.0, 20.0])
+P_START = np.array(PARAMS["p_start"])
 
 ###############################################################################
 # Race track

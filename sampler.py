@@ -4,6 +4,9 @@ Controller-agnostic: the profile is any callable u(t) -> (m,) defined on [0, T].
 The simulator holds a constant input over each substep [a, b] of length dt; the
 returned value is the average of u over that substep (Simpson's rule, exact for
 profiles up to cubic in t within a substep).
+
+Simpson's rule: evaluate u at the start, middle, and end of the step and weight 
+them as 1:4:1 such that average of u over [a,b] = (u(a)+4u(mid)+u(b))/6
 """
 
 import numpy as np

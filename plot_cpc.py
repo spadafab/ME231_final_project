@@ -17,7 +17,7 @@ from matplotlib import animation
 from mpl_toolkits.mplot3d.art3d import Line3DCollection
 from constants import vmax, wmax, Tmin, Tmax, n_input
 
-DEFAULT_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results', 'cpc_solution.npz')
+DEFAULT_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'main_result_dyn', 'main_cpc_solution_dyn.npz')
 
 
 def plot_results(npz_path=DEFAULT_NPZ, show=True):

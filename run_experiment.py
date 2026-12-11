@@ -1,30 +1,37 @@
-from constants import *
-from solve_cpc import solve_cpc
-from reference_for_mpcc import load_reference_xyz
-import os
+from nmpc import NMPCTracker, compute_stats
+from simulate_mujoco import simulate_mujoco
+from MPCCTracker import MPCCTracker
+from test_trajectories import LOADERS
+import numpy as np
 
-from mpcc.mpcc import load_reference, build_reference, build_mpcc, step, DT_MPC
-from sampler import sample
-
-# Calling CPC Planner
+# LOADERS = {"setpoint": load_setpoint, "toy": load_toy_track, "cpc": load_cpc}
 
 
-# pOpt, uOpt, tNOpt = solve_cpc()
+# FOR NMPC
+# CASE = "cpc"
+# ref, x0, gates, t_final = LOADERS[CASE]()
+# nmpc_tracker = NMPCTracker(ref)
+# nmpc_tracker.reset(x0)
 
+# # closed loop with the MuJoCo plant
+# log = simulate_mujoco(nmpc_tracker, x0, t_final=t_final + 1.0)
 
-npz_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'main_result_dyn', 'main_cpc_solution_dyn.npz')
+# if gates is None:   # setpoint case: just check the final error
+#     print("final position error [m]:", np.linalg.norm(log["x"][-1, 0:3] - ref.p))
+# else:
+#     stats, events = compute_stats(log, gates, reference=ref)
+#     for k, v in stats.items():
+#         print(f"{k:28s} {v}")
 
-d = np.load(npz_path)
-pOpt, qOpt, vOpt, wOpt, uOpt = d['p'], d['q'], d['v'], d['w'], d['u']
-progOpt, muOpt, P_w = d['prog'], d['mu'], d['P_w']
-tNOpt, dtol = float(d['tN']), float(d['dtol'])
+# #### replay the simulation
+# from replay import replay
+# replay(log, f"results/{CASE}_follow.gif",   gates=gates, ref=ref)
+# replay(log, f"results/{CASE}_overview.gif", gates=gates, ref=ref, view="overview")
 
-print(f"Optimal trajectory: {pOpt}")
-print(f"Optimal thrusts: {uOpt}")
-print(f"Optimal tN: {tNOpt}")
-
-# modifying data for MPCC
-t_cpc = np.linspace(0.0, tNOpt, pOpt.shape[1])
-ref = load_reference_xyz(pOpt, t=t_cpc)
-
-print(f"ref is {ref}")
+# FOR MPCC
+ref, x0, gates, t_final = LOADERS["cpc_mpcc"]()
+tracker = MPCCTracker(ref)
+tracker.reset(x0)
+log = simulate_mujoco(tracker, x0, t_final=2.0)        # short runs for now
+from replay import replay
+replay(log, "results/cpc_mpcc_follow.gif", gates=gates, ref=ref["traj"])
