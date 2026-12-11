@@ -1,0 +1,6 @@
+results/
+results_dyn/
+MuJocCo-drones-gym/
+*.pyc
+*.gif
+__pycache__
