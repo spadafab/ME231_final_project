@@ -44,4 +44,4 @@ python -m pip install -r requirements.txt
 python -c "import openscvx, numpy, scipy, matplotlib; print('Dependencies OK')"
 ```
 
-Run `python MPCC.py` from this folder. The bundled `planner_orbit.pkl` supplies the reference, so the planner does not need to run first. PDF plotting additionally requires a working LaTeX installation with the `amsmath` and `bm` packages (for example, TeX Live, MacTeX, or MiKTeX). Install LaTeX using the target platform's package manager.
+`mpcc/mpcc.py` is a library: `solve()` solves the MPCC over the full horizon and `step()` returns the first input segment (FOH rotor thrust rates). The bundled `planner_orbit.pkl` supplies the reference, so the planner does not need to run first. Run the closed-loop experiment (MPCC + MuJoCo simulator) with `python run_experiment.py` from this folder.
