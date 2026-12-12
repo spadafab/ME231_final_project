@@ -1,20 +1,19 @@
-""""
-Building the CPC solver but with u = [T, tau1, tau2, tau3] instead of
-u = [T1, T2, T3, T4]
-
-Haven't yet set constraints and initial guesses for tau values
-"""
-
 import casadi as ca
+from constants import *
 from dynamic_helper import *
 import numpy as np
 import time 
-from constants import * 
-import os, sys
 
+####### CONSTRUCT P_GUESS ##################################################################################
+# define k_gate as a time variable. It's a list of M node indices saying
+# at which node you guess each gate gets passed. Only an initial guess
+# the optimizer is free to move the passing times with CPC
 
+# loop over the M gates, j+1/M is the fraction of the way through the lap at which j is reached
+# do +1 so the first gate isn't at fraction 0 which is where the start is. N converts the fraction
+# into a node index. round() converts to integer and min caps the index at N-1.
+    
 def solve_cpc():
-
     knot_pos = np.column_stack([x0[:npos], P_w])    # npos x (M+1): start, then gates (the P_w checkpoints)
 
     # length of each segment and the cumulative distance to each gate
@@ -29,7 +28,6 @@ def solve_cpc():
     p_guess = np.vstack([np.interp(nodes, knot_nodes, knot_pos[i,:])
                         for i in range(npos)])
     v_guess = np.gradient(p_guess, tN_guess/N, axis=1)
-
     ####### CONSTRUCT MU_GUESS ##################################################################################
     # use k_gate to seed mu, so the progress guess agrees with the path
     mu_guess = np.zeros((M,N))
@@ -44,8 +42,8 @@ def solve_cpc():
     for j, kj in enumerate(k_gate): #[size M+1 {0 to M}, elements of M {from first element of k_gate to M}]
         prog_guess[j, kj + 1:] = 0.0 #change the progress to 0 in the time-step AFTER the gate has been crossed
 
-
     ####### DEFINE OPTI, VARIABLES, AND COST FUNCTION ####################################################################
+    # define the modeller
     opti = ca.Opti()
 
     # define the optimization variables
@@ -67,12 +65,12 @@ def solve_cpc():
     dt = tN/N
 
     # define the cost function
-    cost = tN 
+    cost = tN # yeah...that's it. Want to minimize tN
     opti.minimize(cost)
 
     x_dyn = ca.vertcat(p, q, v, w)
-
-    ##################### DEFINE CONSTRAINTS ########################################################################
+   ##################### DEFINE CONSTRAINTS ########################################################################
+    # constraints
 
     #initial state constraint
     opti.subject_to(x_dyn[:,0] == x_init)
@@ -90,8 +88,8 @@ def solve_cpc():
         # satisfy drone dynamics
         opti.subject_to(x_dyn[:,k+1] == x_dyn[:,k] + dt * rk4_step_dyn(x_dyn[:,k], u[:,k], dt))
 
-        # limits on collective thrusts
-        opti.subject_to(opti.bounded(Tcoll_min, u[0,k], Tcoll_max))
+        # limits on thrusts
+        opti.subject_to(opti.bounded(np.full(n_input, Tmin), u[:,k], np.full(n_input, Tmax)))
 
         # satisfy progress evolution dynamics
         opti.subject_to(prog[:,k+1] == prog[:,k] - mu[:,k])
@@ -99,9 +97,9 @@ def solve_cpc():
         # bounds on omega
         opti.subject_to(opti.bounded(-wmax, w[:,k], wmax))
 
-        # bounds on tau
-        for i in range(3):
-            opti.subject_to(opti.bounded(-tau_max[i], u[i+1,k], tau_max[i]))
+
+        # quaternion norm constraint, RK4 doesn't preserve norm
+        # opti.subject_to(ca.sumsqr(q[:,k]) == 1)
 
         # for each waypoint/gate
         for j in range(0, M):
@@ -119,34 +117,36 @@ def solve_cpc():
             if j < M-1:
                 opti.subject_to(prog[j, k] <= prog[j + 1, k])
 
+    # quaternion norm constraint, RK4 doesn't preserve norm
+    # opti.subject_to(ca.sumsqr(q[:,N]) == 1)
     ############# DEFINE SOLVER AND SET INITIAL GUESSES ##################################################################
     # Solve
     opti.solver('ipopt', {'print_time':False, 'expand':True},
                 {'print_level':5, 'max_iter':3000, 'mu_strategy':'adaptive'})
+
 
     # set initial guesses
     opti.set_initial(p, p_guess)
     opti.set_initial(mu, mu_guess)
     opti.set_initial(prog, prog_guess)
     opti.set_initial(q, np.tile(q_guess, (1, N+1)))
-    opti.set_initial(u, np.vstack([np.full((1, N), m*g), np.zeros((3, N))]))
+    opti.set_initial(u, np.tile(u_guess.reshape(-1,1), (1,N)))
     opti.set_initial(tN, tN_guess)
     opti.set_initial(v, v_guess)
-
-
 
     ############### SOLVE THE OPTIMIZATION PROBLEM ######################################################################
     solved = False
     sol = None
     try:
         tic = time.perf_counter()
-        for e in [1e-1, 1e-2, 1e-3, 1e-5]:              # tightens the gate condition step by step
+        for e in [1e-1, 1e-2, 1e-3, 3e-4, 1e-4]:              # tightens the gate condition step by step
             opti.set_value(eps, e)
             sol = opti.solve()
+            toc = time.perf_counter()
             opti.set_initial(sol.value_variables())     # warm start the next, tighter solve
-        
+            opti.set_initial(opti.lam_g, sol.value(opti.lam_g))   # warm start the duals too
         solved = True
-        toc = time.perf_counter()
+        
 
     except RuntimeError as err:
         print('Solve failed: ', str(err).splitlines()[0])
@@ -157,7 +157,6 @@ def solve_cpc():
             opti.debug.show_infeasibilities(1e-4)       # only constraints violated by more than 1e-4
 
             # save the last iterate
-            os.makedirs('results_dyn', exist_ok=True)
             np.savez('results_dyn2/cpc_debug_dyn2.npz',
                     p=opti.debug.value(p), q=opti.debug.value(q), v=opti.debug.value(v),
                     w=opti.debug.value(w), u=opti.debug.value(u), prog=opti.debug.value(prog),
@@ -168,10 +167,7 @@ def solve_cpc():
         if sol is not None:                             # an earlier, looser episode step did solve
             print("Keeping the last successful solve")
             solved = True
-            toc = time.perf_counter()
-
-        else:
-            pOpt = qOpt = vOpt = wOpt = uOpt = tNOpt = JOpt = None
+            
 
     if solved:
         pOpt = sol.value(p).reshape(p.shape)
@@ -190,14 +186,19 @@ def solve_cpc():
         print(f"Optimal lap time: {JOpt}")
         print(f"Solved nlp in {toc - tic:.4f} seconds")
 
+
+
+
+
+    ####### SAVE + PLOT ###############################################################################
     # Save the solution so it can be re-plotted without re-solving:  python plot_cpc.py
     if solved:
         import os
         from plot_cpc import plot_results
 
-        out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'main_result_dyn') # ME231_final_project\results_dyn2
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
         os.makedirs(out_dir, exist_ok=True)
-        npz_path = os.path.join(out_dir, 'main_cpc_solution_dyn.npz')
+        npz_path = os.path.join(out_dir, 'cpc_solution.npz')
         np.savez(npz_path, p=pOpt, q=qOpt, v=vOpt, w=wOpt, u=uOpt,
                 prog=progOpt, mu=muOpt, tN=tNOpt, P_w=P_w, dtol=dtol)
         print(f"Solution saved to {npz_path}")
@@ -205,45 +206,3 @@ def solve_cpc():
         plot_results(npz_path)
 
     return pOpt, uOpt, tNOpt
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ####### SAVE + PLOT ###############################################################################
-# # Save the solution so it can be re-plotted without re-solving:  python plot_cpc.py
-# if solved:
-#     import os
-#     from plot_cpc import plot_results
-
-#     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results_dyn2') # ME231_final_project\results_dyn2
-#     os.makedirs(out_dir, exist_ok=True)
-#     npz_path = os.path.join(out_dir, 'cpc_solution_dyn2.npz')
-#     np.savez(npz_path, p=pOpt, q=qOpt, v=vOpt, w=wOpt, u=uOpt,
-#              prog=progOpt, mu=muOpt, tN=tNOpt, P_w=P_w, dtol=dtol)
-#     print(f"Solution saved to {npz_path}")
-
-#     plot_results(npz_path)

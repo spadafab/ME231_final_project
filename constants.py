@@ -21,7 +21,7 @@ _RAW_GATE_CENTERS = [
 ]
 
 P_w = np.array(_RAW_GATE_CENTERS).T
-N = 500 # CPC, number of nodes
+N = 350 # CPC, number of nodes
 M = P_w.shape[1] # number of waypoints/gates
 
 # CPC define count for state dimensions
@@ -66,4 +66,10 @@ dtol = 0.7 # CPC waypoint distance tolerance [m]
 
 # Define guesses
 q_guess = np.array([[1],[0], [0], [0]])
-tN_guess = 174
+u_guess = np.full(4, m*g/4)
+tN_guess = 8.4
+
+# Additions for kinematic planner
+GATE_SIZE = 5.0  
+GATE_CENTERS = np.array(_RAW_GATE_CENTERS) + np.array([GATE_SIZE / 2, 0.0, GATE_SIZE / 2])
+GATE_YAW = np.array([0.0, 0.0, np.pi, 0.0, 0.0, np.pi, np.pi, 0.0, np.pi, np.pi])

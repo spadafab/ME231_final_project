@@ -34,6 +34,28 @@ import openscvx as ox
 from openscvx import Problem
 
 import common as C
+import constants as K
+
+# Vehicle from constants.py / params.json instead of common.py.
+# common.py's functions read these at call time, so overriding them here is enough.
+C.G = K.g
+C.GRAVITY = np.array([0.0, 0.0, -K.g])
+C.MASS = K.m
+C.J_DIAG = np.array(K.J_diagonals, dtype=float)
+C.N_ROTORS = 4
+C.F_ROTOR_MIN = K.Tmin
+C.F_ROTOR_MAX = K.Tmax
+C.T_MAX = K.Tcoll_max
+C.TAU_MAX = np.array(K.tau_max, dtype=float)
+C.ARM_LENGTH = K.l
+C.C_TAU = K.ct
+C.ALLOC = np.vstack([np.ones(4), np.array(K.params["torque_allocation"])])
+C.ALLOC_INV = np.linalg.inv(C.ALLOC)
+C.VEL_MAX = np.array(K.params["vel_max"], dtype=float)
+C.OMEGA_MAX = np.array(K.params["omega_max"], dtype=float)
+C.POS_MIN = np.array(K.params["pos_min"], dtype=float)
+C.POS_MAX = np.array(K.params["pos_max"], dtype=float)
+C.P_START = np.array(K.params["p_start"], dtype=float)
 
 ###############################################################################
 # MPCC parameters
