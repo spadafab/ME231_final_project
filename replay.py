@@ -171,17 +171,23 @@ def _add_polyline(scn, P, rgba, width_px):
                              np.asarray(a, float), np.asarray(b, float))
 
 
-def _add_gate(scn, gate, bar=None):
-    """Square gate frame: 4 boxes around the opening, in the gate's plane."""
+def _add_gate(scn, gate, frame_thickness=0.05, frame_depth=0.05):
+    """Square gate frame, same geometry as make_gate() in the kinematic planner's
+    track_v2.py: two posts and top/bottom bars around the opening.
+
+    frame_thickness: bar width around the opening [m]
+    frame_depth:     bar thickness along the direction of travel (gate normal) [m]
+    """
     c = np.asarray(gate.center, dtype=float)
     n, lat, up = gate.normal, gate.lateral, np.array([0.0, 0.0, 1.0])
-    w, h = gate.width / 2, gate.height / 2
-    bar = bar or max(0.03, 0.06 * min(gate.width, gate.height))
+    hw, hh = gate.width / 2, gate.height / 2
+    th, dp = frame_thickness, frame_depth
     R = np.column_stack([n, lat, up]).ravel()          # box axes: normal, lateral, up
-    for off, half in [(up * (h + bar), (bar, w + 2 * bar, bar)),     # top
-                      (-up * (h + bar), (bar, w + 2 * bar, bar)),    # bottom
-                      (lat * (w + bar), (bar, bar, h)),              # left
-                      (-lat * (w + bar), (bar, bar, h))]:            # right
+    # box half-sizes are along (normal, lateral, up)
+    for off, half in [(lat * (hw + th / 2), (dp / 2, th / 2, hh + th)),     # right post
+                      (-lat * (hw + th / 2), (dp / 2, th / 2, hh + th)),    # left post
+                      (up * (hh + th / 2), (dp / 2, hw, th / 2)),           # top bar
+                      (-up * (hh + th / 2), (dp / 2, hw, th / 2))]:         # bottom bar
         g = _next_geom(scn)
         if g is None:
             return
