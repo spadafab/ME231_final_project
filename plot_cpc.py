@@ -17,7 +17,12 @@ from matplotlib import animation
 from mpl_toolkits.mplot3d.art3d import Line3DCollection
 from constants import vmax, wmax, Tmin, Tmax, n_input
 
-DEFAULT_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results', 'cpc_solution.npz')
+# DEFAULT_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results', 'cpc_eps_0.001.npz')
+
+# DEFAULT_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results_hint8', 'cpc_eps_0.001.npz')
+
+DEFAULT_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results_hint8', 'cpc_solution.npz')
+
 
 
 def plot_results(npz_path=DEFAULT_NPZ, show=True):
@@ -62,15 +67,33 @@ def plot_results(npz_path=DEFAULT_NPZ, show=True):
             [2*(qx*qy + qw*qz),     1 - 2*(qx**2 + qz**2), 2*(qy*qz - qw*qx)],
             [2*(qx*qz - qw*qy),     2*(qy*qz + qw*qx),     1 - 2*(qx**2 + qy**2)]])
 
+    # gate frames: same bar geometry the planner avoids (gate_bar_corners in solve_cpc.py)
+    from solve_cpc import gate_bar_corners
+    from constants import D_w
+    def box_edges(center, corners, normal):
+        """The 12 edges of a box: corner pairs that differ along exactly one box axis"""
+        n = normal / np.linalg.norm(normal)
+        R = np.column_stack([n, [-n[1], n[0], 0.0], [0.0, 0.0, 1.0]])   # gate axes
+        side = np.sign((corners - center) @ R)                          # (8, 3) of +-1
+        return [(corners[a], corners[b]) for a in range(8) for b in range(a + 1, 8)
+                if np.sum(side[a] != side[b]) == 1]
+
+    gate_edges = np.array([edge
+                           for j in range(M)
+                           for bc, corners in gate_bar_corners(P_w[:, j], D_w[:, j])
+                           for edge in box_edges(bc, np.asarray(corners), D_w[:, j])])
+
     def draw_gates(ax):
-        """Gate centres plus a wireframe sphere of radius dtol (the pass tolerance)"""
+        """Gate frames (4 bars each), gate centres, and a faint sphere of radius dtol (the pass tolerance)"""
+        ax.add_collection(Line3DCollection(gate_edges, colors='tab:orange', linewidths=1.2,
+                                           label='gate frames'))
         uu, vv = np.mgrid[0:2*np.pi:16j, 0:np.pi:9j]
         for j in range(M):
             c = P_w[:, j]
             ax.plot_wireframe(c[0] + dtol*np.cos(uu)*np.sin(vv),
                               c[1] + dtol*np.sin(uu)*np.sin(vv),
-                              c[2] + dtol*np.cos(vv), color='tab:red', alpha=0.25, linewidth=0.5)
-        ax.scatter(*P_w, color='tab:red', s=30, depthshade=False, label='gates')
+                              c[2] + dtol*np.cos(vv), color='tab:red', alpha=0.15, linewidth=0.5)
+        ax.scatter(*P_w, color='tab:red', s=15, depthshade=False, label='gate centres')
 
     def set_equal_3d(ax, pts, pad=1.0):
         """Equal axis scaling so the trajectory isn't distorted"""
@@ -79,7 +102,7 @@ def plot_results(npz_path=DEFAULT_NPZ, show=True):
         ax.set_box_aspect(hi - lo)
         ax.set_xlabel('x [m]'); ax.set_ylabel('y [m]'); ax.set_zlabel('z [m]')
 
-    all_pts = np.hstack([pOpt, P_w])
+    all_pts = np.hstack([pOpt, P_w, gate_edges.reshape(-1, 3).T])   # include the frames in the axis limits
 
     # ---- figure 1: 3D trajectory, coloured by time ------------------------------------------
     fig3d = plt.figure(figsize=(9, 7))
