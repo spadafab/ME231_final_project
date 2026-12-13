@@ -43,7 +43,7 @@ import kinematic_planner as kp
 ###############################################################################
 # Settings
 ###############################################################################
-PLANNER = "cpc"      # "kinematic" or "cpc"
+PLANNER = "kinematic"      # "kinematic" or "cpc"
 CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.1 s)
@@ -90,22 +90,19 @@ def make_plan_kinematic(track):
     limits = kp.limits_from_constants(thrust_fraction=THRUST_FRACTION)
 
     if CONTROLLER == "mpcc":
-        # The MPCC models the vehicle in common.py, which differs from params.json.
-        # Plan within what that vehicle can do.
-        import common as C
         import mpcc
         limits.update({
-            "mass": C.MASS,
-            "inertia": C.J_DIAG,
-            "a_max": THRUST_FRACTION * C.T_MAX / C.MASS,
-            "omega_max": float(C.OMEGA_MAX[0]),
-            "thrust_rate_max": C.N_ROTORS * mpcc.DF_MAX / C.MASS,   # rotor-rate limit
+            "mass": K.m,
+            "inertia": np.asarray(K.J_diagonals),
+            "a_max": THRUST_FRACTION * K.Tcoll_max / K.m,
+            "omega_max": float(K.wmax),
+            "thrust_rate_max": K.params["n_rotors"] * mpcc.DF_MAX / K.m,   # rotor-rate limit
             "v_max": min(limits["v_max"], mpcc.VTHETA_MAX),         # progress-speed limit
         })
 
     start = {"p": P_START, "v": np.zeros(3), "a": np.zeros(3)}       # hover
     plan = kp.plan_trajectory(track, limits, start, order=GATE_ORDER, yaw=YAW,
-                              nodes_per_phase=NODES_PER_PHASE, approach_cone=APPROACH_CONE)
+                              nodes_per_phase=NODES_PER_PHASE, approach_cone=APPROACH_CONE, max_iter=10000)
     if not plan["success"]:
         raise SystemExit(f"planner failed: {plan['status']}")
     dense = kp.sample_plan(plan, dt=0.01, extend=EXTEND)
