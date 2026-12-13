@@ -18,12 +18,10 @@ Implementation choices (group decisions):
     * gates: dynamic contour weight + square approach-pyramid constraints;
     * solver: OpenSCvx (sequential convex programming), continuous time,
       cost as an integrated state, -mu * sum(v_theta) <=> -mu * theta(T_h);
-    * plant: nominal 6-DOF model integrated with SciPy (RK45), FOH input.
-Test scenario: first leg, from the start point to the 3rd gate.
+    * input to the plant: FOH on the rotor thrust rates (see step()).
 """
 
 import pickle
-import time as pytime
 from pathlib import Path
 
 import numpy as np
@@ -71,31 +69,27 @@ SIGMA_GATE = 3.0  # [m] width of the gate bump
 Q_OMEGA = 1e-3  # Q_w = Q_OMEGA * I
 R_DF = 1e-6  # R_df = R_DF * I
 MU = 0.01  # progress weight mu
-W_COST = 1.0  # overall cost scaling in the SCP objective
-LAM_PROX = 1e0  # SCP proximal (trust-region) weight
-LAM_VC = 1e4  # SCP virtual-control penalty (> scaled cost weights)
-K_MAX = 10  # max SCP iterations per MPC step (real-time-iteration spirit)
 
 DF_MAX = 100.0  # rotor thrust rate bound [N/s]
 DVTHETA_MAX = 50.0  # progress acceleration bound [m/s^2]
 VTHETA_MAX = 60.0  # progress speed bound [m/s]
 
 S_GATE_MARGIN = 10.0  # [m] pyramid stays active until theta = s_gate + margin
-N_GATES_LEG = 3  # first leg: start -> 3rd gate
 DS_REF = 0.5  # reference resampling [m]
 
 
 ###############################################################################
 # Reference path from the planner (lap 2 = periodic orbit)
 ###############################################################################
-REFERENCE_PATH = Path(__file__).with_name("planner_orbit.pkl")
+REFERENCE_PATH = Path(__file__).resolve().parent.parent / "planner_orbit.pkl"
 
 
 def load_reference(path=REFERENCE_PATH):
+    """Read the planner orbit (pickle), densify lap 2, and build the MPCC reference."""
     with open(path, "rb") as f:
         plan = pickle.load(f)
     nodes, k1 = plan["nodes"], plan["k_lap1"]
-    t0, tf = nodes["time"][k1, 0], nodes["time"][-1, 0]
+    t0 = nodes["time"][k1, 0]
     # Dense lap-2 path by multiple shooting: each interval is propagated from its
     # node with the FOH planner inputs (a single 48 s open-loop propagation of
     # the unstable dynamics drifts by ~1 m, so it is not used).
@@ -120,6 +114,29 @@ def load_reference(path=REFERENCE_PATH):
     t, p, v = np.concatenate(t_list), np.concatenate(p_list), np.concatenate(v_list)
     ref_defect = np.linalg.norm(p[-1] - nodes["position"][-1])
 
+    # initial state of lap 2 (orbit state)
+    T_tau = np.concatenate([nodes["thrust_force"][k1, 2:3], nodes["torque"][k1]])
+    x0 = {
+        "position": nodes["position"][k1],
+        "velocity": nodes["velocity"][k1],
+        "attitude": nodes["attitude"][k1] / np.linalg.norm(nodes["attitude"][k1]),
+        "angular_velocity": nodes["angular_velocity"][k1],
+        "rotor_thrust": np.clip(C.ALLOC_INV @ T_tau, C.F_ROTOR_MIN, C.F_ROTOR_MAX),
+    }
+    ref = build_reference(t, p, v, x0)
+    ref["defect_end"] = ref_defect
+    return ref
+
+
+def build_reference(t, p, v, x0):
+    """MPCC reference from a dense closed path (one lap) given by any planner.
+
+    t: (n,) times [s] starting at 0; p, v: (n, 3) positions and velocities;
+    x0: initial state dict (position, velocity, attitude, angular_velocity, rotor_thrust).
+    """
+    t = np.asarray(t, float) - t[0]
+    T_lap = t[-1]
+
     # arc length s(t) = int |v| dt
     speed = np.linalg.norm(v, axis=1)
     s = np.concatenate([[0.0], np.cumsum(0.5 * (speed[1:] + speed[:-1]) * np.diff(t))])
@@ -137,9 +154,9 @@ def load_reference(path=REFERENCE_PATH):
         "s": np.concatenate([s_u + k * L for k in laps]),
         "p": np.tile(p_u, (len(laps), 1)),
         "v": np.tile(v_u, (len(laps), 1)),
-        "t": np.concatenate([t_u + k * (tf - t0) for k in laps]),
+        "t": np.concatenate([t_u + k * T_lap for k in laps]),
         "L": L,
-        "T_lap": tf - t0,
+        "T_lap": T_lap,
     }
     spl = CubicSpline(ref["s"], ref["p"], axis=0)
     tan = spl(ref["s"], 1)
@@ -154,16 +171,7 @@ def load_reference(path=REFERENCE_PATH):
     d2 = np.stack([np.sum((ref["p"] - g) ** 2, axis=1) for g in C.GATE_CENTERS])
     ref["q_c"] = Q_C_NOM + Q_C_WP * np.sum(np.exp(-0.5 * d2 / SIGMA_GATE**2), axis=0)
 
-    # initial state of lap 2 (orbit state)
-    T_tau = np.concatenate([nodes["thrust_force"][k1, 2:3], nodes["torque"][k1]])
-    ref["x0"] = {
-        "position": nodes["position"][k1],
-        "velocity": nodes["velocity"][k1],
-        "attitude": nodes["attitude"][k1] / np.linalg.norm(nodes["attitude"][k1]),
-        "angular_velocity": nodes["angular_velocity"][k1],
-        "rotor_thrust": np.clip(C.ALLOC_INV @ T_tau, C.F_ROTOR_MIN, C.F_ROTOR_MAX),
-    }
-    ref["defect_end"] = ref_defect
+    ref["x0"] = x0
     return ref
 
 
@@ -293,12 +301,12 @@ def build_mpcc(ref):
             # OpenSCvx applies lam_cost to the *scaled* states (range-normalized):
             # multiply by the state range to obtain the physical weights 1 and mu.
             "lam_cost": {
-                "mpcc_cost": W_COST * float(mpcc_cost.max[0] - mpcc_cost.min[0]),
-                "progress": W_COST * MU * float(progress.max[0] - progress.min[0]),
+                "mpcc_cost": 1.0 * float(mpcc_cost.max[0] - mpcc_cost.min[0]),
+                "progress": 1.0 * MU * float(progress.max[0] - progress.min[0]),
             },
-            "lam_prox": LAM_PROX,
-            "lam_vc": LAM_VC,
-            "k_max": K_MAX,
+            "lam_prox": 1e0,  # SCP proximal (trust-region) weight
+            "lam_vc": 1e4,  # virtual-control penalty (> scaled cost weights)
+            "k_max": 10,  # max SCP iterations per MPC step
             "ep_tr": 1e-3,
         },
     )
@@ -307,7 +315,7 @@ def build_mpcc(ref):
 
 
 ###############################################################################
-# Warm start, receding horizon, plant
+# Warm start and initial state
 ###############################################################################
 def ref_along(ref, s_query):
     """Planner position/velocity at arc length s (periodic)."""
@@ -367,238 +375,38 @@ def set_initial_state(h, x, theta, vtheta):
     h["mpcc_cost"].initial = np.array([0.0])
 
 
-def pack(x):
-    return np.concatenate(
-        [x["position"], x["velocity"], x["attitude"], x["angular_velocity"], x["rotor_thrust"]]
-    )
-
-
-def unpack(z):
-    return {
-        "position": z[0:3],
-        "velocity": z[3:6],
-        "attitude": z[6:10] / np.linalg.norm(z[6:10]),
-        "angular_velocity": z[10:13],
-        "rotor_thrust": np.clip(z[13:17], C.F_ROTOR_MIN, C.F_ROTOR_MAX),
-    }
-
-
-def plant_step(x, df0, df1):
-    """Integrate the nominal 6-DOF plant over one MPC step with FOH rotor rates."""
-
-    def rhs(tt, z):
-        df = df0 + (df1 - df0) * tt / DT_MPC
-        zz = np.concatenate([z[:6], z[6:10], z[10:13], z[13:17]])
-        return C.rotor_plant_rhs(zz, df)
-
-    sol = solve_ivp(rhs, (0.0, DT_MPC), pack(x), rtol=1e-8, atol=1e-8, dense_output=True)
-    tt = np.linspace(0.0, DT_MPC, 11)
-    return unpack(sol.y[:, -1]), sol.sol(tt).T, tt
-
-
-def gate_crossings(p_hist):
-    """Return, for each leg gate, the (y, z) offset from the center when x crosses its plane."""
-    out = []
-    for j in range(N_GATES_LEG):
-        g = C.GATE_CENTERS[j]
-        hit = None
-        for k in range(1, len(p_hist)):
-            a, b = p_hist[k - 1, 0] - g[0], p_hist[k, 0] - g[0]
-            if a * b <= 0 and a != b:
-                w = a / (a - b)
-                q = p_hist[k - 1] + w * (p_hist[k] - p_hist[k - 1])
-                if np.all(np.abs(q[1:] - g[1:]) <= 4.0):  # crossing near this gate
-                    hit = q[1:] - g[1:]
-                    break
-        out.append(hit)
-    return out
-
-
 ###############################################################################
-# Closed loop: first leg (start -> gate 3)
+# Single MPCC solve (full horizon)
 ###############################################################################
-def run(max_steps=200, verbose=True):
-    ref = load_reference()
-    problem, h = build_mpcc(ref)
+def solve(problem, h, ref, x, theta, vtheta, nodes_prev=None):
+    """Solve the MPCC over the full horizon from state x.
 
-    x = dict(ref["x0"])
-    theta, vtheta = 0.0, float(np.linalg.norm(x["velocity"]))
-    s_stop = ref["s_gate"][N_GATES_LEG - 1] + 15.0
-
+    nodes_prev: previous solution (warm start by shift); None on the first call.
+    Returns the solution nodes over the N_MPC horizon nodes.
+    """
     set_initial_state(h, x, theta, vtheta)
-    initial_guess(h, ref, x, theta)
-    problem.initialize()
-
-    log = {k: [] for k in ["t", "p", "v", "w", "f", "theta", "vtheta", "e_l", "e_c", "solve_ms"]}
-    dense = []
-    horizons = []
-    for step in range(max_steps):
-        problem.reset()
-        tic = pytime.perf_counter()
-        problem.solve()
-        res = problem.post_process()
-        solve_ms = 1e3 * (pytime.perf_counter() - tic)
-        nodes = res.nodes
-
-        # errors at the current state
-        pd, _ = ref_along(ref, np.array([theta]))
-        tng = np.array([np.interp(theta, ref["s"], ref["tan"][:, i]) for i in range(3)])
-        e = x["position"] - pd[0]
-        el = float(e @ tng)
-        ec = float(np.linalg.norm(e - el * tng))
-
-        for k, val in zip(
-            log.keys(),
-            [
-                step * DT_MPC,
-                x["position"],
-                x["velocity"],
-                x["angular_velocity"],
-                x["rotor_thrust"],
-                theta,
-                vtheta,
-                el,
-                ec,
-                solve_ms,
-            ],
-        ):
-            log[k].append(np.copy(val))
-        horizons.append(np.asarray(nodes["position"]).copy())
-
-        # apply first input to the plant
-        x_new, seg, tt = plant_step(x, nodes["rotor_rate"][0], nodes["rotor_rate"][1])
-        dense.append(np.column_stack([tt + step * DT_MPC, seg[:, :3]]))
-        x = x_new
-        theta = float(nodes["progress"][1, 0])
-        vtheta = float(nodes["progress_rate"][1, 0])
-
-        if verbose:
-            print(
-                f"step {step:3d} t={step * DT_MPC:5.2f}s theta={theta:7.2f} "
-                f"v={np.linalg.norm(x['velocity']):5.2f} e_l={el:+.3f} e_c={ec:.3f} "
-                f"solve={solve_ms:6.0f} ms"
-            )
-        if theta >= s_stop:
-            break
-        set_initial_state(h, x, theta, vtheta)
-        shift_guess(h, nodes, ref)
-
-    log = {k: np.array(v) for k, v in log.items()}
-    log["dense"] = np.concatenate(dense)
-    log["horizons"] = horizons
-    log["crossings"] = gate_crossings(log["dense"][:, 1:])
-    log["t_leg_ref"] = float(np.interp(ref["s_gate"][N_GATES_LEG - 1], ref["s"], ref["t"]))
-    log["ref"] = {k: ref[k] for k in ["s", "p", "t", "tan", "q_c", "s_gate", "L", "T_lap"]}
-    return log
+    if nodes_prev is None:
+        initial_guess(h, ref, x, theta)
+        problem.initialize()
+    else:
+        shift_guess(h, nodes_prev, ref)
+    problem.reset()
+    problem.solve()
+    return problem.post_process().nodes
 
 
-def leg_time(log, gate_idx):
-    """Time at which the closed loop crosses the plane of gate gate_idx (first crossing)."""
-    d = log["dense"]
-    g = C.GATE_CENTERS[gate_idx]
-    a = d[:, 1] - g[0]
-    for k in range(1, len(d)):
-        if a[k - 1] * a[k] <= 0 and np.all(np.abs(d[k, 2:] - g[1:]) <= 4.0):
-            w = a[k - 1] / (a[k - 1] - a[k])
-            return d[k - 1, 0] + w * (d[k, 0] - d[k - 1, 0])
-    return None
+def step(problem, h, ref, x, theta, vtheta, nodes_prev=None):
+    """One MPC iteration: solve the full horizon, return the first input segment.
+
+    The input over [0, DT_MPC] is FOH on the rotor thrust rates, from r0 to r1,
+    starting at the current thrusts x["rotor_thrust"].
+    Returns (r0, r1, theta_next, vtheta_next, nodes).
+    """
+    nodes = solve(problem, h, ref, x, theta, vtheta, nodes_prev)
+    r0 = np.asarray(nodes["rotor_rate"][0])
+    r1 = np.asarray(nodes["rotor_rate"][1])
+    theta_next = float(nodes["progress"][1, 0])
+    vtheta_next = float(nodes["progress_rate"][1, 0])
+    return r0, r1, theta_next, vtheta_next, nodes
 
 
-def plot(log, fname="mpcc_first_leg.pdf"):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    matplotlib.rcParams.update(
-        {
-            "text.usetex": True,
-            "font.family": "serif",
-            "font.serif": ["Computer Modern Roman"],
-            "text.latex.preamble": r"\usepackage{amsmath}\usepackage{bm}",
-            "font.size": 13,
-            "axes.labelsize": 13,
-            "xtick.labelsize": 12,
-            "ytick.labelsize": 12,
-        }
-    )
-    import matplotlib.pyplot as plt
-
-    ref = log["ref"]
-    d = log["dense"]
-    s_end = ref["s_gate"][N_GATES_LEG - 1] + 15.0
-    m = (ref["s"] >= -2.0) & (ref["s"] <= s_end)
-
-    fig, ax = plt.subplots(1, 3, figsize=(10.5, 3.3))
-    ax[0].plot(ref["p"][m, 0], ref["p"][m, 1], "--", color="0.6", lw=1.2, label="reference (lap 2)")
-    ax[0].plot(d[:, 1], d[:, 2], color="C0", lw=1.6, label="MPCC closed loop")
-    for j in range(N_GATES_LEG + 1):
-        V = np.array(C.GATE_VERTICES[j])
-        ax[0].plot(V[:, 0], V[:, 1], "k-", lw=3)
-    ax[0].annotate("G1", C.GATE_CENTERS[0][:2] + np.array([2.0, 3.0]), fontsize=12)
-    ax[0].annotate("G2--G4", C.GATE_CENTERS[1][:2] + np.array([-40.0, -10.0]), fontsize=12)
-    ax[0].plot(*C.P_START[:2], "ko", ms=4)
-    ax[0].set_xlabel(r"$x$ [m]")
-    ax[0].set_ylabel(r"$y$ [m]")
-    ax[0].set_aspect("equal", "datalim")
-    ax[0].legend(fontsize=11, loc="lower left")
-    ax[0].set_title("top view", fontsize=13)
-
-    # front view (y-z) of the hairpin through G2, G3 (and G4 after the leg)
-    mh = m & (ref["p"][:, 0] > 75.0)
-    ax[1].plot(ref["p"][mh, 1], ref["p"][mh, 2], "--", color="0.6", lw=1.2)
-    dh = d[:, 1] > 75.0
-    ax[1].plot(d[dh, 2], d[dh, 3], color="C0", lw=1.6)
-    hw, mg = C.GATE_HALF_WIDTH, C.GATE_HALF_WIDTH - C.GATE_MARGIN
-    for j in range(1, N_GATES_LEG + 1):
-        g = C.GATE_CENTERS[j]
-        for w, sty in [(hw, "k-"), (mg, "k:")]:
-            ax[1].plot(
-                g[1] + w * np.array([-1, 1, 1, -1, -1]),
-                g[2] + w * np.array([-1, -1, 1, 1, -1]),
-                sty,
-                lw=1.5 if w == hw else 0.8,
-            )
-        dz = hw + 0.4 if j == 1 else -hw - 1.4
-        ax[1].annotate(f"G{j + 1}", (g[1] - 0.8, g[2] + dz), fontsize=12)
-    for j in range(N_GATES_LEG):
-        c = log["crossings"][j]
-        if c is not None and j > 0:
-            g = C.GATE_CENTERS[j]
-            ax[1].plot(g[1] + c[0], g[2] + c[1], "rx", ms=6)
-    ax[1].set_xlabel(r"$y$ [m]")
-    ax[1].set_ylabel(r"$z$ [m]")
-    ax[1].set_aspect("equal", "datalim")
-    ax[1].set_title(r"front view of the hairpin ($x>75$ m)", fontsize=13)
-
-    t = log["t"]
-    ax[2].plot(t, log["e_c"], label=r"$\|\bm e_c\|$ [m]")
-    ax[2].plot(t, np.abs(log["e_l"]), label=r"$|e_l|$ [m]")
-    ax2 = ax[2].twinx()
-    ax2.plot(t, np.linalg.norm(log["v"], axis=1), color="C2", lw=1.0, label=r"$\|\bm v\|$")
-    ax2.plot(t, log["vtheta"], ":", color="C3", lw=1.0, label=r"$v_\theta$")
-    ax2.set_ylabel("speed [m/s]")
-    ax[2].set_xlabel(r"$t$ [s]")
-    ax[2].set_ylabel("error [m]")
-    h1, l1 = ax[2].get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax[2].legend(h1 + h2, l1 + l2, fontsize=11, loc="upper right")
-    ax[2].set_title("errors and speed", fontsize=13)
-    fig.tight_layout()
-    fig.savefig(fname)
-    plt.close(fig)
-
-
-if __name__ == "__main__":
-    if not REFERENCE_PATH.exists():
-        raise SystemExit(f"missing bundled controller reference: {REFERENCE_PATH}")
-    log = run()
-    t3 = leg_time(log, N_GATES_LEG - 1)
-    print(f"gate-3 crossing: MPCC {t3:.3f} s vs reference {log['t_leg_ref']:.3f} s")
-    for j, c in enumerate(log["crossings"]):
-        print(f"gate {j + 1}: offset (y,z) = {c}")
-    print(
-        f"max |e_c| = {log['e_c'].max():.3f} m, RMS e_c = {np.sqrt(np.mean(log['e_c'] ** 2)):.3f} m, "
-        f"median solve = {np.median(log['solve_ms'][1:]):.0f} ms"
-    )
-    with open("mpcc_log.pkl", "wb") as f:
-        pickle.dump(log, f)
-    plot(log)
