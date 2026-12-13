@@ -6,7 +6,7 @@ Pipeline
 
 Planners:
     "kinematic"  kinematic_planner.py: point mass, jerk input, solved here (1-2 min)
-    "cpc"        solve_cpc.py (full dynamics, CPC): loaded from its saved result
+    "cpc"        solve_cpc_hint8.py (full dynamics, CPC): loaded from its saved result
                  (CPC_SOURCE = "load") or solved first (CPC_SOURCE = "solve", slow)
 
 Controllers:
@@ -17,7 +17,7 @@ Controllers:
             Saved as rotor thrusts held for MPCC_HOLD: the exact average thrust over each
             slice of a step (MuJoCo uses the same held commands).
 
-Saved file (results_experiment/<planner>_<controller>_for_simulator.npz):
+Saved file (<output directory>/<planner>_<controller>_for_simulator.npz):
     p0, v0, q0, w0   initial state: position, velocity, attitude [qw qx qy qz] body->world,
                      body rates (body frame)
     u                (n, 4) rotor thrusts [T1..T4] in N, one row per command
@@ -47,7 +47,7 @@ from sampler import sample
 PLANNER = "cpc"      # "kinematic" or "cpc"
 CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
-MPCC_SOLVER = "openscvx"   # "ipopt", "openscvx", or "acados"
+MPCC_SOLVER = "openscvx"   # "openscvx", "ipopt", or "acados"
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.05 s)
 DT_SIM = 0.005             # plant integration step [s]; must divide HOLD
 EXTEND = 1.0               # straight flight added after the last gate [s]
@@ -68,6 +68,9 @@ CPC_SHIFT_TO_CENTERS = False   # if the CPC aimed at the raw P_w points (gate co
                               # its path by the corner -> center offset so it goes through the gates
 
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results_experiment")
+if PLANNER == "cpc" and CONTROLLER == "mpcc":
+    output_folder = "mpcc" if MPCC_SOLVER == "ipopt" else MPCC_SOLVER
+    OUT_DIR = os.path.join(os.path.dirname(CPC_NPZ), output_folder)
 P_START = np.array(K.params["p_start"], dtype=float)     # start position (params.json)
 SIMULATOR = "mujoco" # choice betwee mujoco (calls simulate_mujoco) and model (calls nmpc.simulate)
 
@@ -117,7 +120,7 @@ def make_plan_cpc(track):
     """The CPC planner's result, in the same form as the kinematic planner's."""
     if CPC_SOURCE == "solve":
         from solve_cpc_hint8 import solve_cpc
-        solve_cpc()                                  # saves its result to results/cpc_solution.npz
+        solve_cpc()                                  # saves results_hint8/cpc_solution.npz
     elif CPC_SOURCE != "load":
         raise SystemExit(f"unknown CPC_SOURCE {CPC_SOURCE!r}: use 'load' or 'solve'")
     if not os.path.exists(CPC_NPZ):
@@ -225,10 +228,19 @@ def run_mpcc(dense, plan):
     if not np.isclose(sim_freq * MPCC_HOLD, 1.0, rtol=0.0, atol=1e-9):
         raise SystemExit("MPCC_HOLD must be the reciprocal of an integer simulator frequency")
 
-    ref = load_reference_xyz(dense["p"], t=dense["t"], closed=False, ds_ref=mpcc.DS_REF)
+    gate_times = None
+    if PLANNER == "cpc":
+        gate_times = plan["t"][plan["gate_nodes"]]
+    ref = load_reference_xyz(
+        dense["p"], t=dense["t"], closed=False, ds_ref=mpcc.DS_REF,
+        velocity=dense["v"], gate_times=gate_times,
+    )
     ref["x0"]["attitude"] = dense["q"][0].copy()
-    ref["x0"]["velocity"] = dense["v"][0].copy()
-    problem, h = mpcc.build_mpcc(ref, solver=MPCC_SOLVER)
+    ref["x0"]["angular_velocity"] = dense["w"][0].copy()
+    scenario = None
+    if PLANNER == "cpc":
+        scenario = os.path.basename(os.path.dirname(CPC_NPZ)).removeprefix("results_")
+    problem, h = mpcc.build_mpcc(ref, solver=MPCC_SOLVER, scenario=scenario)
 
     x = dict(ref["x0"])
     theta, vtheta = 0.0, float(np.linalg.norm(x["velocity"]))
@@ -275,10 +287,12 @@ def run_mpcc(dense, plan):
     held = np.concatenate(commands)
     states = np.asarray(states)
     x_cmd = states[::round(dt / MPCC_HOLD)]
+    rotor_rate_max = getattr(h["rotor_rate"], "max", [mpcc.DF_MAX])
     vehicle = {"mass": C.MASS, "inertia": C.J_DIAG.tolist(), "gravity": C.G,
                "rotor_thrust_min": C.F_ROTOR_MIN, "rotor_thrust_max": C.F_ROTOR_MAX,
                "arm_length": C.ARM_LENGTH, "allocation_matrix": C.ALLOC.tolist(),
-               "omega_max": C.OMEGA_MAX.tolist(), "rotor_rate_max": mpcc.DF_MAX}
+               "omega_max": C.OMEGA_MAX.tolist(),
+               "rotor_rate_max": float(rotor_rate_max[0])}
     return {
         "x0": x_cmd[0],
         "rotor_thrust0": thrust0,

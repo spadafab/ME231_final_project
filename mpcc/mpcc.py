@@ -21,6 +21,8 @@ Implementation choices (group decisions):
 """
 
 import pickle
+import sys
+from ctypes import CDLL
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -70,17 +72,29 @@ Q_C_WP = 400.0  # q_wp (peak increase at gates)
 SIGMA_GATE = 3.0  # [m] width of the gate bump
 Q_OMEGA = 1e-3  # Q_w = Q_OMEGA * I
 R_DF = 1e-6  # R_df = R_DF * I
-MU = 0.0  # progress weight mu
+MU = 10.0  # progress weight mu
 Q_PROGRESS_RATE = 10.0
-PLANNER_SPEED_SCALE = 0.70
+PLANNER_SPEED_SCALE = 1.0
 PLANNER_SPEED_FLOOR = 6.0  # [m/s] before scaling, so rest can initiate motion
 
-DF_MAX = 1000.0  # rotor thrust rate bound [N/s]
-DVTHETA_MAX = 50.0  # progress acceleration bound [m/s^2]
-VTHETA_MAX = 60.0  # progress speed bound [m/s]
+DF_MAX = 1e6  # rotor thrust rate bound [N/s]
+DVTHETA_MAX = 5e2  # progress acceleration bound [m/s^2]
+VTHETA_MAX = 1e2  # progress speed bound [m/s]
 
 S_GATE_MARGIN = 1.0  # [m] pyramid stays active until theta = s_gate + margin
 DS_REF = 0.5  # reference resampling [m]
+
+_HINT8_OPENSCVX_OPTIONS = {
+    "rotor_rate_limit": 2500.0,
+    "progress_acc_limit": 175.0,
+    "gate_weight": 1200.0,
+    "gate_sigma": 5.0,
+    "gate_margin": 5.0,
+    "proximal_weight": 0.05,
+    "cost_scale": 0.001,
+    "max_iterations": 20,
+    "speed_scale": 1.25,
+}
 
 
 ###############################################################################
@@ -179,16 +193,23 @@ def build_reference(t, p, v, x0):
 ###############################################################################
 # MPCC problem
 ###############################################################################
-def build_mpcc(ref, *, solver="ipopt"):
+def build_mpcc(ref, *, solver="ipopt", scenario=None, scvx_options=None):
+    """Build the MPCC, applying any solver tuning for the named scenario."""
     if solver in {"ipopt", "acados"}:
         problem = _CasadiMPCC(ref) if solver == "ipopt" else _AcadosMPCC(ref)
         return problem, problem.handles
     if solver in {"openscvx", "icore"}:
-        return _build_openscvx(ref, use_icore=solver == "icore")
+        tuning = _HINT8_OPENSCVX_OPTIONS if solver == "openscvx" and scenario == "hint8" else {}
+        return _build_openscvx(ref, use_icore=solver == "icore", **(tuning | (scvx_options or {})))
     raise ValueError(f"Unknown MPCC solver: {solver!r}")
 
 
-def _build_openscvx(ref, *, use_icore=False):
+def _build_openscvx(
+    ref, *, use_icore=False, rotor_rate_limit=DF_MAX, progress_acc_limit=DVTHETA_MAX,
+    gate_weight=Q_C_WP, gate_sigma=SIGMA_GATE, gate_margin=S_GATE_MARGIN,
+    proximal_weight=1.0, max_iterations=10, cost_scale=1.0,
+    speed_scale=PLANNER_SPEED_SCALE,
+):
     s_d = ref["s"]
 
     position = ox.State("position", shape=(3,))
@@ -215,19 +236,19 @@ def _build_openscvx(ref, *, use_icore=False):
     mpcc_cost.final = [ox.Minimize(0.0)]
 
     rotor_rate = ox.Control("rotor_rate", shape=(4,))  # df
-    rotor_rate.min, rotor_rate.max = np.full(4, -DF_MAX), np.full(4, DF_MAX)
+    rotor_rate.min, rotor_rate.max = np.full(4, -rotor_rate_limit), np.full(4, rotor_rate_limit)
     progress_acc = ox.Control("progress_acc", shape=(1,))  # dv_theta
-    progress_acc.min, progress_acc.max = np.array([-DVTHETA_MAX]), np.array([DVTHETA_MAX])
+    progress_acc.min, progress_acc.max = np.array([-progress_acc_limit]), np.array([progress_acc_limit])
 
     # reference p_d(theta), tangent t(theta), weight q_c(theta)
     th = progress[0]
     p_d = ox.Concat(*[ox.Cinterp(th, s_d, ref["p"][:, i]) for i in range(3)])
     tng = ox.Concat(*[ox.Cinterp(th, s_d, ref["tan"][:, i]) for i in range(3)])
     d2 = np.stack([np.sum((ref["p"] - gate) ** 2, axis=1) for gate in C.GATE_CENTERS])
-    contour_weights = Q_C_NOM + Q_C_WP * np.sum(np.exp(-0.5 * d2 / SIGMA_GATE**2), axis=0)
+    contour_weights = Q_C_NOM + gate_weight * np.sum(np.exp(-0.5 * d2 / gate_sigma**2), axis=0)
     q_c = ox.Cinterp(th, s_d, contour_weights)
     planned_speed = ox.Cinterp(th, s_d, np.linalg.norm(ref["v"], axis=1))
-    target_speed = PLANNER_SPEED_SCALE * ox.Max(PLANNER_SPEED_FLOOR, planned_speed)
+    target_speed = speed_scale * ox.Max(PLANNER_SPEED_FLOOR, planned_speed)
 
     e = position - p_d
     e_l = ox.Sum(e * tng)
@@ -282,7 +303,7 @@ def _build_openscvx(ref, *, use_icore=False):
             ox.All(
                 [
                     th >= sp,
-                    th <= sg + S_GATE_MARGIN,
+                    th <= sg + gate_margin,
                     ox.Sum((position - cen) * n_hat) >= 0.0,
                     ox.Sum(velocity * n_hat) <= 0.0,
                 ]
@@ -312,7 +333,7 @@ def _build_openscvx(ref, *, use_icore=False):
         constraints=constraints,
         N=N_MPC,
         float_dtype="float64",
-        solver={"backend": "icore"} if use_icore else None,
+        solver={"backend": "icore"} if use_icore else {"backend": "cvxpy"},
         discretizer={
             "dis_type": "ZOH",
             "custom_integrator": True,
@@ -321,15 +342,15 @@ def _build_openscvx(ref, *, use_icore=False):
         algorithm={
             "autotuner": ox.AdaptiveProximalWeight(),
             # OpenSCvx applies lam_cost to the *scaled* states (range-normalized):
-            # multiply by the state range to obtain the physical weights 1 and mu.
+            # The state ranges preserve the 1:mu cost ratio before uniform scaling.
             "lam_cost": {
-                "mpcc_cost": 1.0 * float(mpcc_cost.max[0] - mpcc_cost.min[0]),
-                "progress": 1.0 * MU * float(progress.max[0] - progress.min[0]),
+                "mpcc_cost": cost_scale * float(mpcc_cost.max[0] - mpcc_cost.min[0]),
+                "progress": cost_scale * MU * float(progress.max[0] - progress.min[0]),
             },
-            "lam_prox": 1e0,  # SCP proximal (trust-region) weight
-            "lam_vc": 1e6,  # virtual-control penalty (> scaled cost weights)
+            "lam_prox": proximal_weight,  # SCP proximal (trust-region) weight
+            "lam_vc": cost_scale * 1e6,  # virtual-control penalty (> scaled cost weights)
             "ep_tr": 1e-3,
-            "k_max": 2,
+            "k_max": max_iterations,
         },
     )
     problem.settings.dev.printing = False
@@ -572,6 +593,19 @@ class _AcadosMPCC(_MultipleShootingMPCC):
         build_path = Path(self._build_directory.name)
         ocp.code_gen_options.code_export_directory = str(build_path / "code")
         ocp.code_gen_options.json_file = str(build_path / "ocp.json")
+        if sys.platform == "darwin":
+            library_dir = Path(ocp.code_gen_options.acados_lib_path)
+            try:
+                CDLL(str(library_dir / "libacados.dylib"))
+            except OSError as exc:
+                dependencies = [library_dir / f"lib{name}.dylib" for name in ("blasfeo", "hpipm")]
+                if "Library not loaded: @rpath/" not in str(exc) or not all(
+                    path.is_file() for path in dependencies
+                ):
+                    raise
+                # Some acados builds use @rpath without including their own lib directory.
+                for path in dependencies:
+                    CDLL(str(path))
         self.solver = AcadosOcpSolver(ocp)
         self._ipopt = None
 

@@ -3,8 +3,11 @@ from scipy.interpolate import CubicSpline
 
 import common as C
 
-def load_reference_xyz(p_xyz, t=None, v_nom=10.0, closed=True, *, ds_ref=0.5):
-    """Reference from an (x,y,z) path. p_xyz: (K,3) or (3,K); t: optional (K,) timestamps."""
+def load_reference_xyz(p_xyz, t=None, v_nom=10.0, closed=True, *, ds_ref=0.5, velocity=None, gate_times=None):
+    """Reference from an (x,y,z) path. p_xyz: (K,3) or (3,K); t: optional (K,) timestamps.
+
+    Optional velocity samples follow the path rows. Gate times are in track order.
+    """
     from constants import m, g
     p = np.asarray(p_xyz, float)
     if p.shape[0] == 3 and p.shape[1] != 3:
@@ -13,19 +16,23 @@ def load_reference_xyz(p_xyz, t=None, v_nom=10.0, closed=True, *, ds_ref=0.5):
     seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
     if t is None:
         t = np.concatenate([[0.0], np.cumsum(seg)]) / v_nom   # assume constant speed
-    t = np.asarray(t, float) - t[0]
+    t0 = t[0]
+    t = np.asarray(t, float) - t0
+    v = None if velocity is None else np.asarray(velocity, float)
 
     if closed and np.linalg.norm(p[-1] - p[0]) > 1e-6:      # close the loop back to the start
         gap = np.linalg.norm(p[0] - p[-1])
         spd_end = seg[-1] / (t[-1] - t[-2])
         p = np.vstack([p, p[:1]])
         t = np.append(t, t[-1] + gap / spd_end)
+        if v is not None:
+            v = np.vstack([v, v[:1]])
 
     keep = np.concatenate([[True], np.linalg.norm(np.diff(p, axis=0), axis=1) > 1e-9])
     p, t = p[keep], t[keep]                           # drop repeated points (s must increase)
     s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
     L = s[-1]
-    v = np.gradient(p, t, axis=0)
+    v = np.gradient(p, t, axis=0) if v is None else v[keep]
 
     # Resample in arc length. Only tile closed paths to avoid a jump at the seam.
     s_u = np.arange(0.0, L, ds_ref)
@@ -47,9 +54,12 @@ def load_reference_xyz(p_xyz, t=None, v_nom=10.0, closed=True, *, ds_ref=0.5):
     spl = CubicSpline(ref["s"], ref["p"], axis=0)
     tan = spl(ref["s"], 1)
     ref["tan"] = tan / np.linalg.norm(tan, axis=1, keepdims=True)
-    ref["s_gate"] = np.array(
-        [s_u[np.argmin(np.linalg.norm(p_u - gc, axis=1))] for gc in C.GATE_CENTERS]
-    )
+    if gate_times is None:
+        ref["s_gate"] = np.array(
+            [s_u[np.argmin(np.linalg.norm(p_u - gc, axis=1))] for gc in C.GATE_CENTERS]
+        )
+    else:
+        ref["s_gate"] = np.interp(np.asarray(gate_times) - t0, t, s)
 
     # no attitude/inputs from the planner: start level, not rotating, at hover thrust
     T_tau = np.array([m * g, 0.0, 0.0, 0.0])
