@@ -45,7 +45,7 @@ import kinematic_planner as kp
 # Settings
 ###############################################################################
 PLANNER = "cpc"      # "kinematic" or "cpc"
-CONTROLLER = "nmpc"        # "nmpc" or "mpcc"
+CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.1 s)
 DT_SIM = 0.005             # plant integration step [s]; must divide HOLD
@@ -117,7 +117,7 @@ def make_plan_kinematic(track):
 def make_plan_cpc(track):
     """The CPC planner's result, in the same form as the kinematic planner's."""
     if CPC_SOURCE == "solve":
-        from solve_cpc import solve_cpc
+        from solve_cpc_hint8 import solve_cpc
         solve_cpc()                                  # saves its result to results/cpc_solution.npz
     elif CPC_SOURCE != "load":
         raise SystemExit(f"unknown CPC_SOURCE {CPC_SOURCE!r}: use 'load' or 'solve'")
