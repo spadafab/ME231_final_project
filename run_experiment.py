@@ -6,40 +6,40 @@ Pipeline
 
 Planners:
     "kinematic"  kinematic_planner.py: point mass, jerk input, solved here (1-2 min)
-    "cpc"        solve_cpc.py (full dynamics, CPC): loaded from its saved result
+    "cpc"        solve_cpc_hint8.py (full dynamics, CPC): loaded from its saved result
                  (CPC_SOURCE = "load") or solved first (CPC_SOURCE = "solve", slow)
 
-Controllers (neither file is changed):
+Controllers:
     "nmpc"  nmpc/ package: tracks p_ref(t), v_ref(t); vehicle from params.json;
             outputs rotor thrusts, re-solved every HOLD seconds
-    "mpcc"  mpcc.py: tracks the path by progress; vehicle from common.py;
-            outputs rotor-thrust RATES every mpcc.DT_MPC (0.1 s), ramped within the step.
+    "mpcc"  mpcc/mpcc.py: tracks the path by progress; vehicle from params.json;
+            outputs rotor-thrust RATES every mpcc.DT_MPC (0.05 s), held constant within the step.
             Saved as rotor thrusts held for MPCC_HOLD: the exact average thrust over each
-            slice of a step (holding the start-of-step thrust for 0.1 s drifts badly).
+            slice of a step (MuJoCo uses the same held commands).
 
-Saved file (results_experiment/<planner>_<controller>_for_simulator.npz):
+Saved file (<output directory>/<planner>_<controller>_for_simulator.npz):
     p0, v0, q0, w0   initial state: position, velocity, attitude [qw qx qy qz] body->world,
                      body rates (body frame)
     u                (n, 4) rotor thrusts [T1..T4] in N, one row per command
     t_cmd            (n,) start time of each command [s]
     hold             each command is held constant for this long [s]
     x_cmd, t_state   closed-loop state, order [p, q, v, w], and its times (NMPC: every
-                     command; MPCC: every 0.1 s controller step)
+                     command; MPCC: every 0.05 s controller step)
     ref_t, ref_p, ref_v, plan_lap_time, plan_phase_times, gate_order
     conventions      JSON text: frames, quaternion, rotor layout, vehicle parameters used
     MPCC only: rotor_thrust0 (its rotor thrusts are states), and the exact commands
-               rotor_rate_start / rotor_rate_end (rates ramped linearly over each step)
+               rotor_rate_start / rotor_rate_end (equal rates held constant over each step)
 """
 
 import json
 import os
 import time
-from mpcc.mpcc import load_reference, build_reference, build_mpcc, step, DT_MPC
-from sampler import sample
+
 import numpy as np
 
 import constants as K
 import kinematic_planner as kp
+from sampler import sample
 
 ###############################################################################
 # Settings
@@ -47,7 +47,8 @@ import kinematic_planner as kp
 PLANNER = "cpc"      # "kinematic" or "cpc"
 CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
-MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.1 s)
+MPCC_SOLVER = "openscvx"   # "openscvx", "ipopt", or "acados"
+MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.05 s)
 DT_SIM = 0.005             # plant integration step [s]; must divide HOLD
 EXTEND = 1.0               # straight flight added after the last gate [s]
 VISUALIZE = True           # True: save and show trajectory plots
@@ -67,6 +68,9 @@ CPC_SHIFT_TO_CENTERS = False   # if the CPC aimed at the raw P_w points (gate co
                               # its path by the corner -> center offset so it goes through the gates
 
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results_experiment")
+if PLANNER == "cpc" and CONTROLLER == "mpcc":
+    output_folder = "mpcc" if MPCC_SOLVER == "ipopt" else MPCC_SOLVER
+    OUT_DIR = os.path.join(os.path.dirname(CPC_NPZ), output_folder)
 P_START = np.array(K.params["p_start"], dtype=float)     # start position (params.json)
 SIMULATOR = "mujoco" # choice betwee mujoco (calls simulate_mujoco) and model (calls nmpc.simulate)
 
@@ -92,10 +96,8 @@ def make_plan_kinematic(track):
     limits = kp.limits_from_constants(thrust_fraction=THRUST_FRACTION)
 
     if CONTROLLER == "mpcc":
-        # The MPCC models the vehicle in common.py, which differs from params.json.
-        # Plan within what that vehicle can do.
         import common as C
-        import mpcc
+        from mpcc import mpcc
         limits.update({
             "mass": C.MASS,
             "inertia": C.J_DIAG,
@@ -118,7 +120,7 @@ def make_plan_cpc(track):
     """The CPC planner's result, in the same form as the kinematic planner's."""
     if CPC_SOURCE == "solve":
         from solve_cpc_hint8 import solve_cpc
-        solve_cpc()                                  # saves its result to results/cpc_solution.npz
+        solve_cpc()                                  # saves results_hint8/cpc_solution.npz
     elif CPC_SOURCE != "load":
         raise SystemExit(f"unknown CPC_SOURCE {CPC_SOURCE!r}: use 'load' or 'solve'")
     if not os.path.exists(CPC_NPZ):
@@ -149,9 +151,6 @@ def make_plan_cpc(track):
             "phase_times": np.diff(np.concatenate([[0.0], t[gate_nodes]]))}
     print(f"CPC plan: lap {tN:.3f} s, {len(t)} nodes, max speed "
           f"{np.linalg.norm(v, axis=1).max():.1f} m/s")
-    if CONTROLLER == "mpcc":
-        print("NOTE: the CPC planned for params.json's vehicle; the MPCC flies common.py's "
-              "weaker one, so expect it to fall behind the plan")
 
     # reference for the controllers: the nodes, then straight flight after the last gate
     dt = t[1] - t[0]
@@ -180,7 +179,7 @@ def run_nmpc(dense):
     # (the plan's first jerk implies a rotation that has not started yet)
     x0 = np.concatenate([dense["p"][0], dense["q"][0], dense["v"][0], np.zeros(3)])
 
-    ctrl = nmpc.NMPCTracker(ref, params, nmpc.NMPCConfig())
+    ctrl = nmpc.NMPCTracker(ref, params, nmpc.NMPCConfig(verbose=True))
     ctrl.reset(x0)
 
     if SIMULATOR == "mujoco":
@@ -214,92 +213,102 @@ def run_nmpc(dense):
 
 
 def run_mpcc(dense, plan):
-    """Closed loop of mpcc.py, with our reference instead of planner_orbit.pkl.
+    """Run MPCC in the imported MuJoCo simulator."""
+    from multi_drone_mujoco.plugins.quad_sim import QuadSim
 
-    Same steps as mpcc.run(), which always loads its own reference and stops
-    after the third gate, so the loop is written out here.
-    """
     import common as C
-    import mpcc
+    from mpcc import mpcc
     from reference_for_mpcc import load_reference_xyz
 
-    ref = load_reference_xyz(dense["p"], t=dense["t"], closed=False)
-    problem, h = mpcc.build_mpcc(ref)
+    dt = mpcc.DT_MPC
+    if abs(dt / MPCC_HOLD - round(dt / MPCC_HOLD)) > 1e-9:
+        raise SystemExit("MPCC_HOLD must divide mpcc.DT_MPC")
+
+    sim_freq = round(1 / MPCC_HOLD)
+    if not np.isclose(sim_freq * MPCC_HOLD, 1.0, rtol=0.0, atol=1e-9):
+        raise SystemExit("MPCC_HOLD must be the reciprocal of an integer simulator frequency")
+
+    gate_times = None
+    if PLANNER == "cpc":
+        gate_times = plan["t"][plan["gate_nodes"]]
+    ref = load_reference_xyz(
+        dense["p"], t=dense["t"], closed=False, ds_ref=mpcc.DS_REF,
+        velocity=dense["v"], gate_times=gate_times,
+    )
+    ref["x0"]["attitude"] = dense["q"][0].copy()
+    ref["x0"]["angular_velocity"] = dense["w"][0].copy()
+    scenario = None
+    if PLANNER == "cpc":
+        scenario = os.path.basename(os.path.dirname(CPC_NPZ)).removeprefix("results_")
+    problem, h = mpcc.build_mpcc(ref, solver=MPCC_SOLVER, scenario=scenario)
 
     x = dict(ref["x0"])
     theta, vtheta = 0.0, float(np.linalg.norm(x["velocity"]))
     s_last_gate = ref["s_gate"][plan["order"][-1]]
     s_stop = s_last_gate + 0.8 * (ref["L"] - s_last_gate)      # most of the exit segment
-    max_steps = int(np.ceil(1.5 * dense["t"][-1] / mpcc.DT_MPC)) + 20
+    max_steps = int(np.ceil(1.5 * dense["t"][-1] / dt)) + 20
 
-    mpcc.set_initial_state(h, x, theta, vtheta)
-    mpcc.initial_guess(h, ref, x, theta)
-    problem.initialize()
+    nodes = None
+    commands, rate0, rate1, solve_time, states = [], [], [], [], []
+    z = np.concatenate([x["position"], x["attitude"], x["velocity"], x["angular_velocity"]])
+    states.append(z)
+    thrust0 = np.copy(x["rotor_thrust"])
+    sim = QuadSim(sim_freq=sim_freq)
+    try:
+        for i in range(max_steps):
+            tic = time.perf_counter()
+            r0, r1, theta, vtheta, nodes = mpcc.step(problem, h, ref, x, theta, vtheta, nodes)
+            solve_time.append(time.perf_counter() - tic)
+            rate0.append(r0)
+            rate1.append(r1)
 
-    states, thrusts, rate0, rate1, solve_time, t_dense, p_dense, v_dense = [], [], [], [], [], [], [], []
-    for step in range(max_steps):
-        problem.reset()
-        tic = time.perf_counter()
-        problem.solve()
-        nodes = problem.post_process().nodes
-        solve_time.append(time.perf_counter() - tic)
+            f0 = x["rotor_thrust"]
+            held = sample(lambda t: f0 + r0 * t, dt, MPCC_HOLD)
+            for command in held:
+                z = sim.run(z, command, MPCC_HOLD)
+                states.append(z)
+            commands.append(held)
 
-        states.append(x)
-        thrusts.append(np.copy(x["rotor_thrust"]))              # thrust at the start of the step
-        rate0.append(np.asarray(nodes["rotor_rate"][0]))
-        rate1.append(np.asarray(nodes["rotor_rate"][1]))
-        x, seg, tt = mpcc.plant_step(x, nodes["rotor_rate"][0], nodes["rotor_rate"][1])
-        t_dense.append(tt + step * mpcc.DT_MPC)
-        p_dense.append(seg[:, 0:3])
-        v_dense.append(seg[:, 3:6])
+            x = {
+                "position": z[0:3],
+                "attitude": z[3:7],
+                "velocity": z[7:10],
+                "angular_velocity": z[10:13],
+                "rotor_thrust": np.clip(f0 + r0 * dt,
+                                        C.F_ROTOR_MIN, C.F_ROTOR_MAX),
+            }
+            print(f"mpcc step {i:3d}  t={i * dt:5.2f}s  theta={theta:7.2f}/{s_stop:.1f}  "
+                  f"speed={np.linalg.norm(x['velocity']):5.2f}  solve={1e3 * solve_time[-1]:5.0f} ms")
+            if theta >= s_stop:
+                break
+    finally:
+        sim.env.close()
 
-        theta = float(nodes["progress"][1, 0])
-        vtheta = float(nodes["progress_rate"][1, 0])
-        print(f"mpcc step {step:3d}  t={step * mpcc.DT_MPC:5.2f}s  theta={theta:7.2f}/{s_stop:.1f}  "
-              f"speed={np.linalg.norm(x['velocity']):5.2f}  solve={1e3 * solve_time[-1]:5.0f} ms")
-        if theta >= s_stop:
-            break
-        mpcc.set_initial_state(h, x, theta, vtheta)
-        mpcc.shift_guess(h, nodes, ref)
-    states.append(x)
-
-    def to_pqvw(s):        # MPCC state dict -> [p, q, v, w] (CPC / NMPC order)
-        return np.concatenate([s["position"], s["attitude"], s["velocity"], s["angular_velocity"]])
-
-    x_cmd = np.array([to_pqvw(s) for s in states])
-
-    # Held thrusts: each 0.1 s step is split into n slices of MPCC_HOLD, and each
-    # slice gets the exact average rotor thrust over it. Within a step the rate ramps
-    # linearly from r0 to r1, so thrust(t) = f0 + r0 t + (r1 - r0) t^2 / (2 h).
-    h = mpcc.DT_MPC
-    n = int(round(h / MPCC_HOLD))
-    if abs(h / MPCC_HOLD - n) > 1e-9:
-        raise SystemExit("MPCC_HOLD must divide mpcc.DT_MPC")
-    held = []
-    for f0, r0, r1 in zip(thrusts, rate0, rate1):
-        for i in range(n):
-            a, b = i * h / n, (i + 1) * h / n
-            held.append(f0 + r0 * (a + b) / 2 + (r1 - r0) / (2 * h) * (a * a + a * b + b * b) / 3)
+    held = np.concatenate(commands)
+    states = np.asarray(states)
+    x_cmd = states[::round(dt / MPCC_HOLD)]
+    rotor_rate_max = getattr(h["rotor_rate"], "max", [mpcc.DF_MAX])
     vehicle = {"mass": C.MASS, "inertia": C.J_DIAG.tolist(), "gravity": C.G,
                "rotor_thrust_min": C.F_ROTOR_MIN, "rotor_thrust_max": C.F_ROTOR_MAX,
                "arm_length": C.ARM_LENGTH, "allocation_matrix": C.ALLOC.tolist(),
-               "omega_max": C.OMEGA_MAX.tolist(), "rotor_rate_max": mpcc.DF_MAX}
+               "omega_max": C.OMEGA_MAX.tolist(),
+               "rotor_rate_max": float(rotor_rate_max[0])}
     return {
         "x0": x_cmd[0],
-        "rotor_thrust0": np.copy(states[0]["rotor_thrust"]),
-        "u": np.array(held),
+        "rotor_thrust0": thrust0,
+        "u": held,
         "t_cmd": MPCC_HOLD * np.arange(len(held)),
         "hold": MPCC_HOLD,
         "x_cmd": x_cmd,
-        "t_state": h * np.arange(len(x_cmd)),
+        "t_state": dt * np.arange(len(x_cmd)),
         "rotor_rate_start": np.array(rate0),
         "rotor_rate_end": np.array(rate1),
-        "t_dense": np.concatenate(t_dense),
-        "p_dense": np.concatenate(p_dense),
-        "v_dense": np.concatenate(v_dense),
+        "t_dense": MPCC_HOLD * np.arange(len(states)),
+        "p_dense": states[:, 0:3],
+        "v_dense": states[:, 7:10],
         "solve_time": np.array(solve_time),
         "vehicle": vehicle,
-        "vehicle_source": "common.py",
+        "vehicle_source": "params.json (MPCC)",
     }
 
 
@@ -327,14 +336,7 @@ def gate_report(track, plan, t, p):
 
 
 def replay_error(result):
-    """Replay the saved commands from the saved initial state, each held for `hold`.
-
-    NMPC: same plant, so this checks that the file's timing and hold are right (should be ~0).
-    MPCC: its real commands ramp within each step, so this shows how much holding the
-    thrust constant for `hold` changes the flight.
-    """
-    from scipy.integrate import solve_ivp
-
+    """Replay the held commands in the same simulator used for feedback."""
     if CONTROLLER == "nmpc":
         import nmpc
         F = nmpc.rk4_casadi(nmpc.dynamics_casadi(result["params"]), DT_SIM)
@@ -346,15 +348,16 @@ def replay_error(result):
                 x[3:7] /= np.linalg.norm(x[3:7])
         return float(np.linalg.norm(x[0:3] - result["x_cmd"][-1, 0:3]))
 
-    import common as C
-    p, q, v, w = np.split(np.array(result["x0"], dtype=float), [3, 7, 10])
-    z = np.concatenate([p, v, q, w])                         # common.py order [p, v, q, w]
-    for u in result["u"]:
-        T, tau = C.thrust_torque(u)
-        z = solve_ivp(lambda t, s: C.rigid_body_rhs(s, T, tau), (0.0, result["hold"]), z,
-                      rtol=1e-9, atol=1e-9).y[:, -1]
-        z[6:10] /= np.linalg.norm(z[6:10])
-    return float(np.linalg.norm(z[0:3] - result["x_cmd"][-1, 0:3]))
+    from multi_drone_mujoco.plugins.quad_sim import QuadSim
+
+    sim = QuadSim(sim_freq=round(1 / result["hold"]))
+    x = result["x0"]
+    try:
+        for u in result["u"]:
+            x = sim.run(x, u, result["hold"])
+    finally:
+        sim.env.close()
+    return float(np.linalg.norm(x[0:3] - result["x_cmd"][-1, 0:3]))
 
 
 ###############################################################################
@@ -379,10 +382,10 @@ def save_for_simulator(result, plan, dense):
         "vehicle": result["vehicle"],
     }
     if CONTROLLER == "mpcc":
-        conventions["commands"] += ("; the MPCC really commands rotor-thrust rates every 0.1 s, "
-                                    "ramped linearly from rotor_rate_start to rotor_rate_end over "
+        conventions["commands"] += ("; the MPCC really commands rotor-thrust rates every 0.05 s, "
+                                    "held constant over "
                                     "each step; u is the exact average thrust over each hold slice")
-        conventions["allocation"] = "common.py ALLOC (old vehicle)"
+        conventions["allocation"] = "common.py ALLOC configured by MPCC from params.json"
 
     data = {
         "p0": x0[0:3], "q0": x0[3:7], "v0": x0[7:10], "w0": x0[10:13],
@@ -432,7 +435,7 @@ def plot_trajectory(track, plan, dense, result):
             ax.plot(sq[:, i], sq[:, j], color="tab:orange", lw=2)
             ax.annotate(str(g["id"]), g["center"][[i, j]], fontsize=9,
                         xytext=(4, 4), textcoords="offset points")
-        ax.plot(*P_START[[i, j]], "go")
+        ax.plot(*fp[0, [i, j]], "go", label="flown start")
         if title.startswith("top"):
             ax.set_aspect("equal", "datalim")     # side view: heights are small, keep auto scale
         ax.set_xlabel("xyz"[i] + " [m]"); ax.set_ylabel("xyz"[j] + " [m]")
