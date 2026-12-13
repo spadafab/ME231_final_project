@@ -45,7 +45,7 @@ import kinematic_planner as kp
 # Settings
 ###############################################################################
 PLANNER = "cpc"      # "kinematic" or "cpc"
-CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
+CONTROLLER = "nmpc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.1 s)
 DT_SIM = 0.005             # plant integration step [s]; must divide HOLD
@@ -61,13 +61,14 @@ APPROACH_CONE = {"half_angle": np.radians(60.0), "margin": 0.5, "nodes": 3}  # m
 
 # CPC planner (always flies all gates, in P_w order)
 CPC_SOURCE = "load"        # "load" = read CPC_NPZ; "solve" = run solve_cpc() first (it saves CPC_NPZ)
-CPC_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_result_dyn", "main_cpc_solution_dyn.npz")
-CPC_SHIFT_TO_CENTERS = True   # if the CPC aimed at the raw P_w points (gate corners), shift
+# CPC_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_result_dyn", "main_cpc_solution_dyn.npz")
+CPC_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results_hint8", "cpc_solution.npz")
+CPC_SHIFT_TO_CENTERS = False   # if the CPC aimed at the raw P_w points (gate corners), shift
                               # its path by the corner -> center offset so it goes through the gates
 
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results_experiment")
 P_START = np.array(K.params["p_start"], dtype=float)     # start position (params.json)
-
+SIMULATOR = "mujoco" # choice betwee mujoco (calls simulate_mujoco) and model (calls nmpc.simulate)
 
 ###############################################################################
 # 1. Plan
@@ -181,10 +182,18 @@ def run_nmpc(dense):
 
     ctrl = nmpc.NMPCTracker(ref, params, nmpc.NMPCConfig())
     ctrl.reset(x0)
-    log = nmpc.simulate(ctrl, x0, t_final=ref.period, params=params,
-                        dt_ctrl=HOLD, dt_sim=DT_SIM)
 
-    n_sub = int(round(HOLD / DT_SIM))
+    if SIMULATOR == "mujoco":
+        from simulate_mujoco import simulate_mujoco
+        dt_sim = 0.001
+        log = simulate_mujoco(ctrl, x0, t_final=ref.period,
+                                dt_ctrl=HOLD, dt_sim=dt_sim)
+    else:
+        dt_sim = DT_SIM
+        log = nmpc.simulate(ctrl, x0, t_final=ref.period, params=params,
+                            dt_ctrl=HOLD, dt_sim=dt_sim)
+
+    n_sub = int(round(HOLD / dt_sim))   # number of physics steps
     vehicle = {k: (list(v) if isinstance(v, tuple) else v) for k, v in params.__dict__.items()}
     vehicle["allocation_matrix"] = params.allocation_matrix().tolist()
     return {
@@ -457,7 +466,8 @@ if __name__ == "__main__":
           f"flown {flown_time:.2f} s, mean solve {1e3 * np.mean(result['solve_time']):.0f} ms")
     n_ok = gate_report(track, plan, result["t_dense"], result["p_dense"])
     print(f"{n_ok}/{len(plan['order'])} gates crossed through the opening")
-    print(f"replay of saved commands: final position differs by {replay_error(result):.3f} m")
+    if SIMULATOR == "model":
+        print(f"replay of saved commands: final position differs by {replay_error(result):.3f} m")
 
     print("saved", save_for_simulator(result, plan, dense))
     if VISUALIZE:

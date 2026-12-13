@@ -74,16 +74,18 @@ def simulate_mujoco(controller, x0, t_final, dt_ctrl=0.05, dt_sim=0.001,
         for i in range(n):  # hold each row
             # run the sim for one hold with row i
             # hold u for one hold in the simulator and get new x
-            x_curr = q_sim.run(x_curr, U[i,:], hold_time, return_traj=False)
+            times, states = q_sim.run(x_curr, U[i,:], hold_time, return_traj=True)
 
+            x_curr = states[-1]
+            
+            # logging x and u
+            Xs.extend(states[1:])
+            Ts.extend(t + times[1:])
+            Us.append(U[i,:].copy())
             T_hold.append(t)
             # advance t
             t += hold_time
-
-            # logging x and u
-            Xs.append(x_curr.copy())
-            Us.append(U[i,:].copy())
-            Ts.append(t)
+            
         
 
     # package the log
