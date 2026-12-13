@@ -1,6 +1,10 @@
-results/
+results/*
+!results/cpc_noloop_guess.npz
+results_hint8/*
+!results_hint8/cpc_solution.npz
+results_gapfill/
 results_dyn/
-MuJocCo-drones-gym/
+MuJoCo-drones-gym/
 *.pyc
 *.gif
 __pycache__

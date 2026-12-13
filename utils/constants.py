@@ -34,9 +34,10 @@ D_w = np.vstack([np.array(RACE_GATE_DIRECTION, dtype=float),     # (3, M) unit v
 
 # Max angle between the velocity and the gate direction at the passing node
 # (pi/2: only "not backwards"; smaller = straighter crossings, larger tN)
-theta_max_gate = np.pi/2
-N = 500 # CPC, number of nodes
+theta_max_gate = np.pi/4
+N = 800 # CPC, number of nodes
 M = P_w.shape[1] # number of waypoints/gates
+gate_plane_dist = 5
 
 # CPC define count for state dimensions
 npos = 3
@@ -75,10 +76,10 @@ vmax = vmax_vector[0]
 
 cD = np.sqrt((4*Tmax/m)**2 - g**2)/vmax # aprrocimate of drag coefficient from Scaramuzza CPC paper
 
-dtol = 0.7 # CPC waypoint distance tolerance [m]
+dtol = 0.6 # CPC waypoint distance tolerance [m]
 
 
 # Define guesses
 q_guess = np.array([[1],[0], [0], [0]])
 u_guess = np.full(4, m*g/4)
-tN_guess = 8.4
+tN_guess = 15
