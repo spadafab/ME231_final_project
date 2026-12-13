@@ -44,4 +44,4 @@ python -m pip install -r requirements.txt
 python -c "import openscvx, numpy, scipy, matplotlib; print('Dependencies OK')"
 ```
 
-Run `python MPCC.py` from this folder. The bundled `planner_orbit.pkl` supplies the reference, so the planner does not need to run first. PDF plotting additionally requires a working LaTeX installation with the `amsmath` and `bm` packages (for example, TeX Live, MacTeX, or MiKTeX). Install LaTeX using the target platform's package manager.
+`mpcc/mpcc.py` is a library: `solve()` solves the MPCC over the full horizon and `step()` returns the first input segment (ZOH rotor thrust rates). The bundled `planner_orbit.pkl` supplies the reference, so the planner does not need to run first. CasADi/IPOPT is the default. To use OpenSCvx, pass `solver="openscvx"` to `build_mpcc()`. Run the closed-loop experiment (MPCC + MuJoCo simulator) with `python run_experiment.py` from this folder. To use acados, install [acados v0.5.5 and its Python interface](https://docs.acados.org/installation/index.html), then pass `solver="acados"` to `build_mpcc()` or set `MPCC_SOLVER = "acados"` in `run_experiment.py`.

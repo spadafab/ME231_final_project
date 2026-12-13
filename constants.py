@@ -20,9 +20,24 @@ _RAW_GATE_CENTERS = [
     np.array([22.250, -42.672, 20.0000]),
 ]
 
-P_w = np.array(_RAW_GATE_CENTERS).T
-N = 350 # CPC, number of nodes
+# Gate centers: _RAW_GATE_CENTERS are gate corners; the real centers are
+# corner + (2.5, 0, 2.5) (same as GATE_CENTERS in common.py and race_track() in nmpc/track.py)
+GATE_OFFSET = np.array([2.5, 0.0, 2.5])
+P_w = np.array(_RAW_GATE_CENTERS).T + GATE_OFFSET[:, None]      # (3, M) real gate centers
+
+# Direction of travel through each gate: +1 = +x, -1 = -x
+# (same as _RACE_GATE_DIRECTION in nmpc/track.py, i.e. -GATE_NORMALS in common.py)
+RACE_GATE_DIRECTION = [+1, +1, -1, +1, +1, -1, -1, +1, -1, -1]
+D_w = np.vstack([np.array(RACE_GATE_DIRECTION, dtype=float),     # (3, M) unit vectors,
+                 np.zeros(len(RACE_GATE_DIRECTION)),             # column j = direction
+                 np.zeros(len(RACE_GATE_DIRECTION))])            # of travel through gate j
+
+# Max angle between the velocity and the gate direction at the passing node
+# (pi/2: only "not backwards"; smaller = straighter crossings, larger tN)
+theta_max_gate = np.pi/4
+N = 800 # CPC, number of nodes
 M = P_w.shape[1] # number of waypoints/gates
+gate_plane_dist = 5
 
 # CPC define count for state dimensions
 npos = 3
@@ -61,13 +76,13 @@ vmax = vmax_vector[0]
 
 cD = np.sqrt((4*Tmax/m)**2 - g**2)/vmax # aprrocimate of drag coefficient from Scaramuzza CPC paper
 
-dtol = 0.7 # CPC waypoint distance tolerance [m]
+dtol = 0.6 # CPC waypoint distance tolerance [m]
 
 
 # Define guesses
 q_guess = np.array([[1],[0], [0], [0]])
 u_guess = np.full(4, m*g/4)
-tN_guess = 8.4
+tN_guess = 15
 
 # Additions for kinematic planner
 GATE_SIZE = 5.0  

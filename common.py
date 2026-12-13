@@ -97,7 +97,7 @@ GATE_NORMALS = [
 ]
 
 # Gate approach pyramids (MPCC safety constraint)
-CONE_HALF_ANGLE = np.deg2rad(60.0)
+CONE_HALF_ANGLE = np.deg2rad(88.0)
 TAN_CONE = np.tan(CONE_HALF_ANGLE)
 _A_CONE = np.diag([1.0, 1.0, 0.0])
 _C_CONE = np.array([0.0, 0.0, 1.0])
