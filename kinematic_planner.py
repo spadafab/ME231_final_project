@@ -248,7 +248,7 @@ def plan_trajectory(track, limits, start, order=None,
                     lead=3.0,                # guess approaches/leaves gates along this length [m]
                     stage_factors=(2.0, 1.4),     # looser solves first: thrust, body-rate and
                                                   # thrust-rate limits times these factors
-                    ipopt_print_level=0,
+                    ipopt_print_level=5,
                     max_iter=3000):
     """Solve the minimum-time problem. Returns a dictionary (see plan_summary for fields).
 

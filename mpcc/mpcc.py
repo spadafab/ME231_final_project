@@ -78,6 +78,7 @@ PLANNER_SPEED_SCALE = 1.0
 PLANNER_SPEED_FLOOR = 6.0  # [m/s] before scaling, so rest can initiate motion
 
 DF_MAX = 1e6  # rotor thrust rate bound [N/s]
+MAX_CONSECUTIVE_FAILURES = 5  # IPOPT: failed solves in a row bridged by the shifted previous solution
 DVTHETA_MAX = 5e2  # progress acceleration bound [m/s^2]
 VTHETA_MAX = 1e2  # progress speed bound [m/s]
 
@@ -532,12 +533,32 @@ class _CasadiMPCC(_MultipleShootingMPCC):
                                lbg=self.lbg, ubg=self.ubg)
         stats = self.solver.stats()
         if not stats["success"]:
-            raise RuntimeError(f"MPCC IPOPT failed: {stats['return_status']}")
+            return self._fallback(nodes_prev, stats["return_status"])
+        self.consecutive_failures = 0
 
         decision = np.asarray(solution["x"]).ravel()
         states = decision[:20 * N_MPC].reshape(N_MPC, 20)
         controls = decision[20 * N_MPC:25 * N_MPC - 5].reshape(N_MPC - 1, 5)
         return self._nodes(states, controls)
+
+    def _fallback(self, nodes_prev, status):
+        """A failed solve: reuse the previous solution shifted by one step (standard MPC
+        fallback), so the next input is the one the last successful plan had for now.
+        Raises on the first step (nothing to shift) or after MAX_CONSECUTIVE_FAILURES."""
+        self.consecutive_failures = getattr(self, "consecutive_failures", 0) + 1
+        self.total_failures = getattr(self, "total_failures", 0) + 1
+        if nodes_prev is None or self.consecutive_failures > MAX_CONSECUTIVE_FAILURES:
+            raise RuntimeError(f"MPCC IPOPT failed: {status} "
+                               f"({self.consecutive_failures} failures in a row)")
+        print(f"WARNING: MPCC IPOPT failed ({status}); using the shifted previous solution "
+              f"({self.consecutive_failures} in a row, {self.total_failures} total)")
+        shifted = {}
+        for name, value in nodes_prev.items():
+            if name in ("time", "_time_dilation"):
+                shifted[name] = value.copy()
+            else:                                   # drop node 0, repeat the last node
+                shifted[name] = np.vstack([value[1:], value[-1:]])
+        return shifted
 
 
 class _AcadosMPCC(_MultipleShootingMPCC):

@@ -47,10 +47,16 @@ from sampler import sample
 PLANNER = "kinematic"      # "kinematic" or "cpc"
 CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
-MPCC_SOLVER = "openscvx"   # "openscvx", "ipopt", or "acados"
+MPCC_SOLVER = "ipopt"   # "openscvx", "ipopt", or "acados"
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.05 s)
 DT_SIM = 1e-4             # physics step [s]; must divide the applicable command hold
-EXTEND = 1.0               # straight flight added after the last gate [s]
+EXTEND = 3.0               # straight flight added after the last gate [s]. Must be longer than
+                           # the MPCC horizon (T_HORIZON = 1 s) at exit speed: with 1.0, the
+                           # horizon ran past the end of the reference ~20 m after the last gate
+                           # (kinematic plan, ~85 m/s) and IPOPT became infeasible
+STOP_AFTER = 0.3           # NMPC flies, and the plots show, this long past the planned last
+                           # gate [s]; the rest of EXTEND only keeps reference ahead of the
+                           # horizon. (MPCC stops by progress instead: s_stop in run_mpcc)
 VISUALIZE = True           # True: save and show trajectory plots
 
 # Kinematic planner
@@ -140,7 +146,11 @@ def make_plan_kinematic(track):
             "inertia": np.asarray(K.J_diagonals),
             "a_max": THRUST_FRACTION * K.Tcoll_max / K.m,
             "omega_max": float(K.wmax),
-            "thrust_rate_max": K.params["n_rotors"] * mpcc.DF_MAX / K.m,   # rotor-rate limit
+            # No thrust-rate limit in the planner. It used to be n_rotors * mpcc.DF_MAX / m, but
+            # DF_MAX = 1e6 made that 4e6 m/s^3: effectively no limit, yet so badly scaled that
+            # IPOPT stalled (inf_pr ~1e7 after 500+ iterations). Even a realistic 1000 m/s^3
+            # did not converge; None (as for the NMPC) solves.
+            "thrust_rate_max": None,
             "v_max": min(limits["v_max"], mpcc.VTHETA_MAX),         # progress-speed limit
         })
 
@@ -205,7 +215,7 @@ def make_plan_cpc(track):
 ###############################################################################
 # 2. Controllers in closed loop with their plant
 ###############################################################################
-def run_nmpc(dense):
+def run_nmpc(dense, plan):
     import nmpc
 
     if abs(HOLD / DT_SIM - round(HOLD / DT_SIM)) > 1e-9:
@@ -218,15 +228,16 @@ def run_nmpc(dense):
 
     ctrl = nmpc.NMPCTracker(ref, params, nmpc.NMPCConfig(verbose=True))
     ctrl.reset(x0)
+    t_final = min(ref.period, plan["lap_time"] + STOP_AFTER)   # stop just after the last gate
 
     if SIMULATOR == "mujoco":
         from simulate_mujoco import simulate_mujoco
         dt_sim = 0.001
-        log = simulate_mujoco(ctrl, x0, t_final=ref.period,
+        log = simulate_mujoco(ctrl, x0, t_final=t_final,
                                 dt_ctrl=HOLD, dt_sim=dt_sim)
     else:
         dt_sim = DT_SIM
-        log = nmpc.simulate(ctrl, x0, t_final=ref.period, params=params,
+        log = nmpc.simulate(ctrl, x0, t_final=t_final, params=params,
                             dt_ctrl=HOLD, dt_sim=dt_sim)
 
     n_sub = int(round(HOLD / dt_sim))   # number of physics steps
@@ -267,6 +278,9 @@ def run_mpcc(dense, plan):
         dense["p"], t=dense["t"], closed=False, ds_ref=mpcc.DS_REF,
         velocity=dense["v"], gate_times=gate_times,
     )
+    # arc length of each gate and of the whole reference: compare with theta in the step log
+    # (e.g. failures after the last s_gate point at the end of the reference, see EXTEND)
+    print("MPCC reference: s_gate =", np.round(ref["s_gate"], 1), f" L = {ref['L']:.1f} m")
     ref["x0"]["attitude"] = dense["q"][0].copy()
     ref["x0"]["angular_velocity"] = dense["w"][0].copy()
     scenario = None
@@ -277,7 +291,9 @@ def run_mpcc(dense, plan):
     x = dict(ref["x0"])
     theta, vtheta = 0.0, float(np.linalg.norm(x["velocity"]))
     s_last_gate = ref["s_gate"][plan["order"][-1]]
-    s_stop = s_last_gate + 0.8 * (ref["L"] - s_last_gate)      # most of the exit segment
+    # stop shortly after the last gate; the rest of the (long, see EXTEND) exit straight
+    # only keeps reference ahead of the horizon and does not need to be flown
+    s_stop = min(s_last_gate + 20.0, s_last_gate + 0.8 * (ref["L"] - s_last_gate))
     max_steps = int(np.ceil(1.5 * dense["t"][-1] / dt)) + 20
 
     nodes = None
@@ -447,6 +463,10 @@ def plot_trajectory(track, plan, dense, result):
         return np.array(pts)
 
     fp, fv, ft = result["p_dense"], result["v_dense"], result["t_dense"]
+    # draw the plan only up to just past the last gate, not the long exit straight (EXTEND),
+    # so the axes stay zoomed on the track
+    keep = dense["t"] <= plan["lap_time"] + STOP_AFTER
+    dense = {k: v[keep] for k, v in dense.items()}
     fig = plt.figure(figsize=(14, 10))
     ax3 = fig.add_subplot(2, 2, 1, projection="3d")
     ax3.plot(*dense["p"].T, "k--", lw=1, label="plan")
@@ -493,7 +513,7 @@ def plot_trajectory(track, plan, dense, result):
 if __name__ == "__main__":
     track, plan, dense = make_plan()
 
-    result = run_nmpc(dense) if CONTROLLER == "nmpc" else run_mpcc(dense, plan)
+    result = run_nmpc(dense, plan) if CONTROLLER == "nmpc" else run_mpcc(dense, plan)
     flown_time = result["t_cmd"][-1] + result["hold"]
     print(f"\n{CONTROLLER.upper()}: {len(result['u'])} commands, hold {result['hold']} s, "
           f"flown {flown_time:.2f} s, mean solve {1e3 * np.mean(result['solve_time']):.0f} ms")
