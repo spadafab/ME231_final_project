@@ -49,7 +49,7 @@ CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
 MPCC_SOLVER = "openscvx"   # "openscvx", "ipopt", or "acados"
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.05 s)
-DT_SIM = 0.005             # plant integration step [s]; must divide HOLD
+DT_SIM = 1e-4             # physics step [s]; must divide the applicable command hold
 EXTEND = 1.0               # straight flight added after the last gate [s]
 VISUALIZE = True           # True: save and show trajectory plots
 
@@ -74,6 +74,44 @@ if PLANNER == "cpc" and CONTROLLER == "mpcc":
 P_START = np.array(K.params["p_start"], dtype=float)     # start position (params.json)
 SIMULATOR = "mujoco" # choice betwee mujoco (calls simulate_mujoco) and model (calls nmpc.simulate)
 
+from types import SimpleNamespace
+
+
+class ModelSim:
+    """Same interface as QuadSim (run(z, u, dt), env.close()), but integrates the nominal
+    model: common.py's rigid body, with the params.json vehicle that mpcc.py sets.
+    z = [p, q, v, w]; u = rotor thrusts [T1..T4], held constant for dt."""
+
+    def __init__(self, sim_freq=None):
+        self.env = SimpleNamespace(close=lambda: None)
+
+    def run(self, z, u, dt):
+        import common as C
+        from scipy.integrate import solve_ivp
+        p, q, v, w = np.split(np.asarray(z, dtype=float), [3, 7, 10])
+        T, tau = C.thrust_torque(u)
+        y = solve_ivp(lambda t, s: C.rigid_body_rhs(s, T, tau), (0.0, dt),
+                      np.concatenate([p, v, q, w]), rtol=1e-9, atol=1e-9).y[:, -1]
+        y[6:10] /= np.linalg.norm(y[6:10])
+        return np.concatenate([y[0:3], y[6:10], y[3:6], y[10:13]])   # back to [p, q, v, w]
+
+
+def make_sim(command_hold):
+    """Create the plant for a piecewise-constant thrust command."""
+    if SIMULATOR == "mujoco":
+        from multi_drone_mujoco.plugins.quad_sim import QuadSim
+
+        if not np.isfinite(DT_SIM) or DT_SIM <= 0:
+            raise SystemExit("DT_SIM must be positive and finite")
+        sim_freq = round(1 / DT_SIM)
+        if sim_freq < 1 or not np.isclose(sim_freq * DT_SIM, 1.0, rtol=0.0, atol=1e-9):
+            raise SystemExit("DT_SIM must be the reciprocal of an integer simulator frequency")
+        substeps = command_hold * sim_freq
+        if round(substeps) < 1 or abs(substeps - round(substeps)) > 1e-9:
+            raise SystemExit("DT_SIM must divide the thrust command hold")
+        return QuadSim(sim_freq=sim_freq)
+    return ModelSim()
+
 ###############################################################################
 # 1. Plan
 ###############################################################################
@@ -96,7 +134,7 @@ def make_plan_kinematic(track):
     limits = kp.limits_from_constants(thrust_fraction=THRUST_FRACTION)
 
     if CONTROLLER == "mpcc":
-        import mpcc
+        from mpcc import mpcc
         limits.update({
             "mass": K.m,
             "inertia": np.asarray(K.J_diagonals),
@@ -212,8 +250,7 @@ def run_nmpc(dense):
 
 
 def run_mpcc(dense, plan):
-    """Run MPCC in the imported MuJoCo simulator."""
-    from multi_drone_mujoco.plugins.quad_sim import QuadSim
+    """Run MPCC with the configured plant."""
 
     import common as C
     from mpcc import mpcc
@@ -222,10 +259,6 @@ def run_mpcc(dense, plan):
     dt = mpcc.DT_MPC
     if abs(dt / MPCC_HOLD - round(dt / MPCC_HOLD)) > 1e-9:
         raise SystemExit("MPCC_HOLD must divide mpcc.DT_MPC")
-
-    sim_freq = round(1 / MPCC_HOLD)
-    if not np.isclose(sim_freq * MPCC_HOLD, 1.0, rtol=0.0, atol=1e-9):
-        raise SystemExit("MPCC_HOLD must be the reciprocal of an integer simulator frequency")
 
     gate_times = None
     if PLANNER == "cpc":
@@ -252,7 +285,7 @@ def run_mpcc(dense, plan):
     z = np.concatenate([x["position"], x["attitude"], x["velocity"], x["angular_velocity"]])
     states.append(z)
     thrust0 = np.copy(x["rotor_thrust"])
-    sim = QuadSim(sim_freq=sim_freq)
+    sim = make_sim(MPCC_HOLD)
     try:
         for i in range(max_steps):
             tic = time.perf_counter()
@@ -347,9 +380,7 @@ def replay_error(result):
                 x[3:7] /= np.linalg.norm(x[3:7])
         return float(np.linalg.norm(x[0:3] - result["x_cmd"][-1, 0:3]))
 
-    from multi_drone_mujoco.plugins.quad_sim import QuadSim
-
-    sim = QuadSim(sim_freq=round(1 / result["hold"]))
+    sim = make_sim(result["hold"])
     x = result["x0"]
     try:
         for u in result["u"]:
