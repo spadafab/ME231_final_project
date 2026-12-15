@@ -44,13 +44,13 @@ from sampler import sample
 ###############################################################################
 # Settings
 ###############################################################################
-PLANNER = "kinematic"      # "kinematic" or "cpc"
+PLANNER = "cpc"             # "kinematic" or "cpc"
 CONTROLLER = "mpcc"        # "nmpc" or "mpcc"
 HOLD = 0.05                # NMPC command period = hold time [s]
-MPCC_SOLVER = "ipopt"   # "openscvx", "ipopt", or "acados"
+MPCC_SOLVER = "openscvx"   # "openscvx", "ipopt", or "acados"
 MPCC_HOLD = 0.005          # MPCC: hold time of the saved thrusts [s]; must divide mpcc.DT_MPC (0.05 s)
 DT_SIM = 1e-4             # physics step [s]; must divide the applicable command hold
-EXTEND = 3.0               # straight flight added after the last gate [s]. Must be longer than
+EXTEND = 1.0 + 1e-4       # straight flight added after the last gate [s]. Must be longer than
                            # the MPCC horizon (T_HORIZON = 1 s) at exit speed: with 1.0, the
                            # horizon ran past the end of the reference ~20 m after the last gate
                            # (kinematic plan, ~85 m/s) and IPOPT became infeasible
@@ -60,6 +60,8 @@ STOP_AFTER = 0.3           # NMPC flies, and the plots show, this long past the 
 VISUALIZE = True           # True: save and show trajectory plots
 
 # Kinematic planner
+KINEMATIC_SOURCE = "load"  # "load" = saved MPCC reference, "solve" = run the kinematic planner
+KINEMATIC_NPZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mpcc_ipopt.log.first_solve.npz")
 GATE_ORDER = None          # None = all gates in constants.py order, e.g. [0, 1, 2]
 YAW = 0.0                  # fixed heading of the planned attitude [rad]
 NODES_PER_PHASE = 20
@@ -137,6 +139,11 @@ def make_plan():
 
 
 def make_plan_kinematic(track):
+    if KINEMATIC_SOURCE == "load":
+        return load_kinematic_reference(track)
+    if KINEMATIC_SOURCE != "solve":
+        raise SystemExit(f"unknown KINEMATIC_SOURCE {KINEMATIC_SOURCE!r}: use 'load' or 'solve'")
+
     limits = kp.limits_from_constants(thrust_fraction=THRUST_FRACTION)
 
     if CONTROLLER == "mpcc":
@@ -160,6 +167,43 @@ def make_plan_kinematic(track):
     if not plan["success"]:
         raise SystemExit(f"planner failed: {plan['status']}")
     dense = kp.sample_plan(plan, dt=0.01, extend=EXTEND)
+    return track, plan, dense
+
+
+def load_kinematic_reference(track):
+    """Read the arc-length reference and initial state saved by the first MPCC solve."""
+    from scipy.interpolate import CubicSpline
+
+    with np.load(KINEMATIC_NPZ, allow_pickle=False) as saved:
+        s, p, v = (saved[key] for key in ("ref_s", "ref_p", "ref_v"))
+        s_gate, x = saved["ref_s_gate"], saved["x_state"]
+
+    # The snapshot includes the exit straight but has no timestamps.
+    speed = np.linalg.norm(v, axis=1)
+    t = np.r_[0.0, np.cumsum(2 * np.diff(s) / (speed[:-1] + speed[1:]))]
+    gate_times = np.interp(s_gate, s, t)
+    tangent = CubicSpline(s, p, axis=0)(s, 1)
+    tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+    reference = {
+        "s": s, "p": p, "v": v, "tan": tangent, "t": t, "L": float(s[-1]),
+        "s_gate": s_gate,
+        "x0": dict(zip(
+            ("position", "attitude", "velocity", "angular_velocity", "rotor_thrust"),
+            np.split(x, [3, 7, 10, 13]),
+        )),
+    }
+    acceleration = np.gradient(v, t, axis=0)
+    jerk = np.gradient(acceleration, t, axis=0)
+    attitude = kp.attitude_outputs(acceleration, jerk, YAW, kp.limits_from_constants())
+    attitude["q"][0], attitude["w"][0] = x[3:7], x[10:13]
+    dense = {"t": t, "p": p, "v": v, **attitude}
+    plan = {
+        "success": True, "status": f"kinematic reference from {os.path.relpath(KINEMATIC_NPZ)}",
+        "lap_time": float(gate_times[-1]), "phase_times": np.diff(np.r_[0.0, gate_times]),
+        "t": gate_times, "gate_nodes": list(range(len(s_gate))),
+        "order": list(range(len(s_gate))), "mpcc_reference": reference,
+    }
+    print(plan["status"])
     return track, plan, dense
 
 
@@ -274,10 +318,12 @@ def run_mpcc(dense, plan):
     gate_times = None
     if PLANNER == "cpc":
         gate_times = plan["t"][plan["gate_nodes"]]
-    ref = load_reference_xyz(
-        dense["p"], t=dense["t"], closed=False, ds_ref=mpcc.DS_REF,
-        velocity=dense["v"], gate_times=gate_times,
-    )
+    ref = plan.get("mpcc_reference")
+    if ref is None:
+        ref = load_reference_xyz(
+            dense["p"], t=dense["t"], closed=False, ds_ref=mpcc.DS_REF,
+            velocity=dense["v"], gate_times=gate_times,
+        )
     # arc length of each gate and of the whole reference: compare with theta in the step log
     # (e.g. failures after the last s_gate point at the end of the reference, see EXTEND)
     print("MPCC reference: s_gate =", np.round(ref["s_gate"], 1), f" L = {ref['L']:.1f} m")

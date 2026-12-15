@@ -93,7 +93,7 @@ _HINT8_OPENSCVX_OPTIONS = {
     "gate_margin": 5.0,
     "proximal_weight": 0.05,
     "cost_scale": 0.001,
-    "max_iterations": 20,
+    "max_iterations": 10,
     "speed_scale": 1.25,
 }
 
@@ -599,7 +599,7 @@ class _AcadosMPCC(_MultipleShootingMPCC):
         options.tf = T_HORIZON
         options.integrator_type = "DISCRETE"
         options.qp_solver = "PARTIAL_CONDENSING_HPIPM"
-        options.nlp_solver_type = "SQP_RTI"
+        options.nlp_solver_type = "SQP"
         options.hessian_approx = "EXACT"
         options.regularize_method = "PROJECT"
         options.globalization = "FIXED_STEP"
@@ -607,7 +607,8 @@ class _AcadosMPCC(_MultipleShootingMPCC):
         options.nlp_solver_tol_eq = 1e-6
         options.nlp_solver_tol_ineq = 1e-6
         options.nlp_solver_tol_comp = 1e-6
-        options.print_level = 1
+        options.print_level = 0
+        options.nlp_solver_max_iter = 1000
 
         # Keep each reference's generated C code and shared library isolated.
         self._build_directory = TemporaryDirectory(prefix="acados_mpcc_")
