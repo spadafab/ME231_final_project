@@ -35,12 +35,16 @@ ARM_LENGTH = 0.15              # m, hub -> rotor (params.json)
 
 def replay(log, out_path, gates=None, ref=None, view="follow", fps=None, stride=1,
            width=960, height=540, follow_distance=4.0, azimuth=-60.0, elevation=-20.0,
+           overview_zoom=1.8, enlarge_drone=False,
            sim=None):
     """Render `log` to `out_path` (.gif or .mp4) and return the path.
 
     gates     : list of nmpc Gate objects to draw (or None)
     ref       : reference to draw: anything with .position(t), or with a fixed .p
     view      : "follow" (camera follows the drone) or "overview" (whole path)
+    overview_zoom : overview only: > 1 moves the camera closer (1 = whole path with margin)
+    enlarge_drone : overview only: draw the drone larger than its true size so it shows from
+                    far away (capped so it still fits through a gate). Default: true size
     fps       : frames per second; default = real time for the chosen stride
     stride    : draw every `stride`-th logged state (2 -> half the frames)
     sim       : an existing QuadSim to reuse
@@ -69,13 +73,19 @@ def replay(log, out_path, gates=None, ref=None, view="follow", fps=None, stride=
     cam.azimuth, cam.elevation = azimuth, elevation
     if view == "overview":
         cam.lookat[:] = 0.5 * (lo + hi)
-        cam.distance = max(3.0, 1.2 * extent)
+        cam.distance = max(3.0, 1.2 * extent / overview_zoom)
         marker_r = max(0.05, extent / 150)      # drone marker, visible from far away
-        drone_scale = max(1.0, 2.5 * marker_r / ARM_LENGTH)   # enlarged so it shows from far away
+        drone_scale = 1.0                       # true size (~0.4 m across)
+        if enlarge_drone:
+            # enlarged so it shows from far away, but capped at a 1 m arm (about 2.8 m across
+            # with rotors) so it still visibly fits through the 5 m gate opening
+            drone_scale = min(max(1.0, 2.5 * marker_r / ARM_LENGTH), 1.0 / ARM_LENGTH)
+        gate_bar = max(0.05, extent / 200)      # thicker frame bars so gates show from far away
     elif view == "follow":
         cam.distance = follow_distance
         marker_r = 0.06                         # the drone mesh is Crazyflie-sized
         drone_scale = 1.0                       # true size
+        gate_bar = 0.15                         # a bit thicker than the real 0.05 m, for visibility
     else:
         raise ValueError("view must be 'follow' or 'overview'")
     ref_px, trail_px = 1.5, 3.0                 # line widths [pixels]
@@ -105,7 +115,7 @@ def replay(log, out_path, gates=None, ref=None, view="follow", fps=None, stride=
 
         if gates:
             for g in gates:
-                _add_gate(scn, g)
+                _add_gate(scn, g, frame_thickness=gate_bar, frame_depth=gate_bar)
         if ref_pts is not None:
             if len(ref_pts) == 1:
                 _add_sphere(scn, ref_pts[0], max(0.05, marker_r), TARGET_RGBA)
@@ -257,14 +267,29 @@ if __name__ == "__main__":
                     default=os.path.join(here, "results_experiment", "cpc_nmpc_for_simulator.npz"),
                     help="saved run (default: results_experiment/cpc_nmpc_for_simulator.npz)")
     ap.add_argument("--view", choices=["follow", "overview", "both"], default="both")
-    ap.add_argument("--out", default=None, help="output file (default: next to the npz, <name>_<view>.gif)")
+    ap.add_argument("--out", default=None, help="output file (default: replay_gifs/<run>_<view>.gif in the repo folder)")
     ap.add_argument("--stride", type=int, default=1, help="draw every n-th logged state")
     ap.add_argument("--fps", type=int, default=None, help="default: real time")
+    ap.add_argument("--enlarge-drone", action="store_true",
+                    help="overview: draw the drone enlarged so it shows from far away")
+    ap.add_argument("--zoom", type=float, default=1.8,
+                    help="overview zoom: > 1 is closer, 1 = whole path with margin (default 1.8)")
     args = ap.parse_args()
 
     log, gates, ref = load_experiment(args.npz)
-    base = os.path.splitext(args.npz)[0].replace("_for_simulator", "")
+    # default output: one replay_gifs/ folder in the repo for every run (replay() creates it).
+    # The run name is the npz name, prefixed by its results folder when that is not
+    # results_experiment, so runs of different plans do not overwrite each other:
+    #   results_experiment/cpc_nmpc_for_simulator.npz     -> replay_gifs/cpc_nmpc_<view>.gif
+    #   results_hint8/mpcc/cpc_mpcc_for_simulator.npz     -> replay_gifs/hint8_mpcc_cpc_mpcc_<view>.gif
+    gif_dir = os.path.join(here, "replay_gifs")
+    name = os.path.splitext(os.path.basename(args.npz))[0].replace("_for_simulator", "")
+    rel = os.path.relpath(os.path.dirname(os.path.abspath(args.npz)), here)
+    parts = [d.removeprefix("results_") for d in rel.split(os.sep)
+             if d not in (".", "results_experiment")]
+    base = os.path.join(gif_dir, "_".join(parts + [name]))
     views = ["follow", "overview"] if args.view == "both" else [args.view]
     for v in views:
         out = args.out if (args.out and len(views) == 1) else f"{base}_{v}.gif"
-        replay(log, out, gates=gates, ref=ref, view=v, stride=args.stride, fps=args.fps)
+        replay(log, out, gates=gates, ref=ref, view=v, stride=args.stride, fps=args.fps,
+               overview_zoom=args.zoom, enlarge_drone=args.enlarge_drone)
