@@ -20,7 +20,9 @@ import numpy as np
 from multi_drone_mujoco.plugins.quad_sim import QuadSim
 
 # marker colours (RGBA)
-GATE_RGBA = np.array([1.0, 0.45, 0.0, 1.0], dtype=np.float32)     # orange
+GATE_RGBA = np.array([1.0, 0.45, 0.0, 1.0], dtype=np.float32)     # orange: not reached yet
+PASSED_RGBA = np.array([0.1, 0.8, 0.2, 1.0], dtype=np.float32)    # green: flown through the opening
+MISSED_RGBA = np.array([0.9, 0.0, 0.9, 1.0], dtype=np.float32)    # magenta: missed
 REF_RGBA = np.array([0.2, 0.6, 1.0, 0.6], dtype=np.float32)       # blue
 TRAIL_RGBA = np.array([1.0, 0.9, 0.1, 1.0], dtype=np.float32)     # yellow
 DRONE_RGBA = np.array([1.0, 0.1, 0.1, 1.0], dtype=np.float32)     # red
@@ -67,6 +69,7 @@ def replay(log, out_path, gates=None, ref=None, view="follow", fps=None, stride=
     if ref_pts is not None:
         lo, hi = np.minimum(lo, ref_pts.min(axis=0)), np.maximum(hi, ref_pts.max(axis=0))
     extent = float(np.linalg.norm(hi - lo))
+    gate_status = _gate_status(t, pos, gates) if gates else []
 
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
@@ -80,12 +83,12 @@ def replay(log, out_path, gates=None, ref=None, view="follow", fps=None, stride=
             # enlarged so it shows from far away, but capped at a 1 m arm (about 2.8 m across
             # with rotors) so it still visibly fits through the 5 m gate opening
             drone_scale = min(max(1.0, 2.5 * marker_r / ARM_LENGTH), 1.0 / ARM_LENGTH)
-        gate_bar = max(0.05, extent / 200)      # thicker frame bars so gates show from far away
+        gate_bar = 0.05                         # true bar size (inflated bars hid near-misses)
     elif view == "follow":
         cam.distance = follow_distance
         marker_r = 0.06                         # the drone mesh is Crazyflie-sized
         drone_scale = 1.0                       # true size
-        gate_bar = 0.15                         # a bit thicker than the real 0.05 m, for visibility
+        gate_bar = 0.05                         # true bar size, so near-misses are not hidden
     else:
         raise ValueError("view must be 'follow' or 'overview'")
     ref_px, trail_px = 1.5, 3.0                 # line widths [pixels]
@@ -114,8 +117,13 @@ def replay(log, out_path, gates=None, ref=None, view="follow", fps=None, stride=
         scn = renderer.scene
 
         if gates:
-            for g in gates:
-                _add_gate(scn, g, frame_thickness=gate_bar, frame_depth=gate_bar)
+            # each gate turns green (passed) or magenta (missed) once the drone gets there;
+            # a miss also gets a magenta ball where the path crossed the gate plane
+            for g, (t_done, passed, p_cross) in zip(gates, gate_status):
+                rgba = GATE_RGBA if t[i] < t_done else (PASSED_RGBA if passed else MISSED_RGBA)
+                _add_gate(scn, g, frame_thickness=gate_bar, frame_depth=gate_bar, rgba=rgba)
+                if t[i] >= t_done and not passed and p_cross is not None:
+                    _add_sphere(scn, p_cross, max(0.15, 2 * marker_r), MISSED_RGBA)
         if ref_pts is not None:
             if len(ref_pts) == 1:
                 _add_sphere(scn, ref_pts[0], max(0.05, marker_r), TARGET_RGBA)
@@ -219,7 +227,52 @@ def _add_polyline(scn, P, rgba, width_px):
                              np.asarray(a, float), np.asarray(b, float))
 
 
-def _add_gate(scn, gate, frame_thickness=0.05, frame_depth=0.05):
+def _gate_status(t, pos, gates):
+    """Per gate: (time it is decided, passed through the opening?, plane-crossing point if missed).
+
+    Uses nmpc's gate_crossings (same test as the run summary). A gate counts as passed if
+    any forward crossing went through the opening. A gate never crossed near its frame is
+    marked missed when the drone crosses a later gate (or at the end of the log).
+    """
+    from nmpc.track import gate_crossings
+    events = gate_crossings(t, pos, gates)
+    status, rows = [], []
+    for j, g in enumerate(gates):
+        ev = [e for e in events if e[1] == j]
+        hit = [e for e in ev if e[2]]
+        if hit:
+            status.append((hit[0][0], True, None))
+            rows.append((j, hit[0][0], "passed", hit[0][3], hit[0][4]))
+        elif ev:
+            te, _, _, lat, dz = ev[0]
+            p = np.asarray(g.center, float) + lat * g.lateral + np.array([0.0, 0.0, dz])
+            status.append((te, False, p))
+            rows.append((j, te, "MISSED", lat, dz))
+        else:
+            later = [e[0] for e in events if e[1] > j]
+            status.append((min(later) if later else t[-1], False, None))
+            rows.append((j, None, "NOT CROSSED", None, None))
+    # table: where the path crossed each gate plane, relative to the gate centre
+    # (lateral: + = along gate.lateral; z: + = up), and how far outside the opening
+    print("replay: gate   time    result       lateral       z    outside opening by")
+    for j, te, res, lat, dz in rows:
+        if lat is None:
+            print(f"        {j:>4}      -    {res:<11}  (never crossed the plane within reach)")
+            continue
+        g = gates[j]
+        out = _outside_opening(lat, dz, g)
+        print(f"        {j:>4}  {te:5.2f}s   {res:<11} {lat:+6.2f} m  {dz:+6.2f} m"
+              f"   {out:5.2f} m" + (f"   (opening half-size {g.width/2:.2f} x {g.height/2:.2f} m)"
+                                     if res == "MISSED" else ""))
+    return status
+
+
+def _outside_opening(lat, dz, gate):
+    """Distance [m] from the crossing point to the gate opening (0 if inside)."""
+    return float(np.hypot(max(abs(lat) - gate.width / 2, 0.0), max(abs(dz) - gate.height / 2, 0.0)))
+
+
+def _add_gate(scn, gate, frame_thickness=0.05, frame_depth=0.05, rgba=GATE_RGBA):
     """Square gate frame, same geometry as make_gate() in the kinematic planner's
     track_v2.py: two posts and top/bottom bars around the opening.
 
@@ -240,7 +293,86 @@ def _add_gate(scn, gate, frame_thickness=0.05, frame_depth=0.05):
         if g is None:
             return
         mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_BOX, np.array(half),
-                            c + off, R, GATE_RGBA)
+                            c + off, R, rgba)
+
+def miss_snapshots(log, gates, out_prefix, ref=None, after=0.6, width=960, height=540, sim=None):
+    """Save one PNG per missed gate: <out_prefix>_miss_gate<j>.png.
+
+    Each image has two panels at the moment the drone crosses the gate plane:
+    left, looking through the gate from behind the drone; right, straight down on the gate.
+    The flown path is drawn up to `after` s past the crossing so you see where it went.
+    Returns the list of written paths.
+    """
+    from PIL import Image, ImageDraw
+
+    t, X = np.asarray(log["t"]), np.asarray(log["x"])
+    pos = X[:, 0:3]
+    status = _gate_status(t, pos, gates)
+    from nmpc.track import gate_crossings
+    events = gate_crossings(t, pos, gates)
+    misses = [j for j, s in enumerate(status) if not s[1]]
+    if not misses:
+        print("replay: no missed gates, no snapshots")
+        return []
+
+    sim = sim or QuadSim()
+    model, data = sim.env.model, sim.env.data
+    model.mat_reflectance[:] = 0.0
+    model.vis.global_.offwidth = max(model.vis.global_.offwidth, width)
+    model.vis.global_.offheight = max(model.vis.global_.offheight, height)
+    renderer = mujoco.Renderer(model, height=height, width=width)
+    ref_pts = _reference_points(ref, t)
+    written = []
+    for j in misses:
+        g = gates[j]
+        t_c, _, p_c = status[j]
+        i = int(np.clip(np.searchsorted(t, t_c), 0, len(t) - 1))
+        i_end = int(np.searchsorted(t, t_c + after))
+        ev = [e for e in events if e[1] == j]
+        lat, dz = (ev[0][3], ev[0][4]) if ev else (None, None)
+        c = np.asarray(g.center, float)
+        az_n = np.degrees(np.arctan2(g.normal[1], g.normal[0]))   # looking along the gate normal
+        panels = []
+        for name, az, el, dist in [("straight through the gate (from behind)", az_n, -3, 11.0),
+                                   ("top view", az_n, -89, 14.0)]:
+            cam = mujoco.MjvCamera()
+            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam.lookat[:] = c
+            cam.azimuth, cam.elevation, cam.distance = az, el, dist
+            sim.set_state(X[i])
+            renderer.update_scene(data, cam)
+            scn = renderer.scene
+            _add_gate(scn, g, rgba=MISSED_RGBA)
+            if ref_pts is not None:
+                _add_polyline(scn, ref_pts, REF_RGBA, 2.0)
+            seg = pos[max(0, i - 200):i_end + 1]
+            seg = seg[_subsample_idx(len(seg), MAX_PATH_SEGMENTS)]
+            _add_polyline(scn, seg, TRAIL_RGBA, 3.0)
+            if p_c is not None:
+                _add_sphere(scn, p_c, 0.12, MISSED_RGBA)
+            _add_quad(scn, X[i, 0:3], X[i, 3:7], 1.0)
+            img = Image.fromarray(renderer.render().copy())
+            ImageDraw.Draw(img).text((10, 10), name, fill=(255, 255, 255))
+            panels.append(img)
+        sheet = Image.new("RGB", (2 * width, height + 30), (20, 20, 20))
+        for k, im in enumerate(panels):
+            sheet.paste(im, (k * width, 30))
+        if lat is None:
+            title = f"gate {j}: never crossed its plane near the frame"
+        else:
+            title = (f"gate {j} MISSED at t = {t_c:.2f} s: crossed at lateral {lat:+.2f} m, z {dz:+.2f} m "
+                     f"from the centre (opening +/-{g.width/2:.1f} x +/-{g.height/2:.1f} m) -> "
+                     f"{_outside_opening(lat, dz, g):.2f} m outside the opening. "
+                     f"Yellow: flown path, blue: reference, ball: plane crossing")
+        ImageDraw.Draw(sheet).text((10, 8), title, fill=(255, 255, 255))
+        out = f"{out_prefix}_miss_gate{j}.png"
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        sheet.save(out)
+        written.append(out)
+        print(f"replay: snapshot -> {out}")
+    renderer.close()
+    return written
+
 
 ###############################################################################
 # command line: replay a run saved by run_experiment.py
@@ -266,7 +398,10 @@ if __name__ == "__main__":
     ap.add_argument("npz", nargs="?",
                     default=os.path.join(here, "results_experiment", "cpc_nmpc_for_simulator.npz"),
                     help="saved run (default: results_experiment/cpc_nmpc_for_simulator.npz)")
-    ap.add_argument("--view", choices=["follow", "overview", "both"], default="both")
+    ap.add_argument("--view", choices=["follow", "overview", "both", "none"], default="both",
+                    help="none: no GIF (e.g. with --snapshots only)")
+    ap.add_argument("--snapshots", action="store_true",
+                    help="also save a PNG of each missed gate: replay_gifs/<run>_miss_gate<j>.png")
     ap.add_argument("--out", default=None, help="output file (default: replay_gifs/<run>_<view>.gif in the repo folder)")
     ap.add_argument("--stride", type=int, default=1, help="draw every n-th logged state")
     ap.add_argument("--fps", type=int, default=None, help="default: real time")
@@ -288,7 +423,9 @@ if __name__ == "__main__":
     parts = [d.removeprefix("results_") for d in rel.split(os.sep)
              if d not in (".", "results_experiment")]
     base = os.path.join(gif_dir, "_".join(parts + [name]))
-    views = ["follow", "overview"] if args.view == "both" else [args.view]
+    views = {"both": ["follow", "overview"], "none": []}.get(args.view, [args.view])
+    if args.snapshots:
+        miss_snapshots(log, gates, base, ref=ref)
     for v in views:
         out = args.out if (args.out and len(views) == 1) else f"{base}_{v}.gif"
         replay(log, out, gates=gates, ref=ref, view=v, stride=args.stride, fps=args.fps,
